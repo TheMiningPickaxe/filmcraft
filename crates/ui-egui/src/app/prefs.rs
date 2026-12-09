@@ -148,7 +148,7 @@ impl FilmcraftApp {
     /// - writes a change made in the panel to the session,
     /// - and takes over a view that was changed in the session (by a command or the control
     ///   channel).
-    pub(super) fn sync_timeline_view(&mut self) {
+    pub(crate) fn sync_timeline_view(&mut self) {
         let Some(active) = self.session.state.active_sequence else {
             self.timeline_view_of = None;
             return;
@@ -156,14 +156,7 @@ impl FilmcraftApp {
         let stored = self.session.state.timeline_views.get(&active).copied();
 
         let v = &mut self.ui.timeline;
-        let shown = filmcraft_engine::project::SequenceView {
-            pps: v.time.points_per_second,
-            scroll: v.time.start.seconds(),
-            v_scroll: v.v_scroll,
-            a_scroll: v.a_scroll,
-            video_track_h: v.video_track_h,
-            audio_track_h: v.audio_track_h,
-        };
+        let shown = timeline_view_shown(&*v);
         let show = |v: &mut state::TimelineView, s: filmcraft_engine::project::SequenceView| {
             v.time = craft::timeline::TimeView::new(filmcraft_time::Tick::from_seconds_f64(s.scroll), s.pps);
             (v.v_scroll, v.a_scroll, v.video_track_h, v.audio_track_h) = (s.v_scroll, s.a_scroll, s.video_track_h, s.audio_track_h);
@@ -174,7 +167,7 @@ impl FilmcraftApp {
             match stored.and_then(|s| s.checked()) {
                 Some(s) => {
                     show(v, s);
-                    self.timeline_view_last = Some(s);
+                    self.timeline_view_last = Some(timeline_view_shown(&*v));
                 }
                 None => {
                     let d = state::TimelineView::default();
@@ -186,13 +179,46 @@ impl FilmcraftApp {
         } else if v.fit_requested {
             // the panel has not fitted the sequence yet: nothing to keep
         } else if self.timeline_view_last != Some(shown) {
+            // A view the Timeline reports for the first time (its default, then the fit that follows it) is not an edit;
+            // a later change is. Zoom and scroll are part of the saved session: the change goes into the autosave
+            // journal through the view counter, never the revision, and a clean project stays clean while dragging.
+            let edited = self.timeline_view_last.is_some();
             self.session.state.timeline_views.insert(active, shown);
             self.timeline_view_last = Some(shown);
+            if edited {
+                self.session.view_changed();
+            }
         } else if let Some(s) = stored.filter(|s| *s != shown).and_then(|s| s.checked()) {
             show(v, s);
             self.timeline_view_last = Some(s);
             self.session.state.timeline_views.insert(active, s);
         }
+    }
+
+    /// A Timeline view the control channel just set (`ui.set`) is the view the Timeline shows from now on, not an edit
+    /// the person made: it becomes the baseline without marking the project changed. The panel's own zoom and scroll
+    /// still mark it (see `sync_timeline_view`).
+    pub(crate) fn acknowledge_timeline_view(&mut self) {
+        let Some(active) = self.session.state.active_sequence else { return };
+        if self.timeline_view_of != Some(active) || self.ui.timeline.fit_requested {
+            return;
+        }
+        let shown = timeline_view_shown(&self.ui.timeline);
+        self.session.state.timeline_views.insert(active, shown);
+        self.timeline_view_last = Some(shown);
+    }
+}
+
+/// The view the Timeline shows, read back. A stored view goes through the Timeline's own rounding (ticks), so a view
+/// that was just shown reads back equal to itself and is not taken for an edit.
+fn timeline_view_shown(v: &state::TimelineView) -> filmcraft_engine::project::SequenceView {
+    filmcraft_engine::project::SequenceView {
+        pps: v.time.points_per_second,
+        scroll: v.time.start.seconds(),
+        v_scroll: v.v_scroll,
+        a_scroll: v.a_scroll,
+        video_track_h: v.video_track_h,
+        audio_track_h: v.audio_track_h,
     }
 }
 

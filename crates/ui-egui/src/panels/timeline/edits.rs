@@ -18,8 +18,16 @@ use crate::dock::PanelKind;
 use crate::panels::mixer::{FADER_RANGE, FADER_SCALE};
 use crate::state::Tool;
 
+/// Where the pointer was when a gesture ended, against the Timeline's tracks: above them, below them, or inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    Inside,
+    Above,
+    Below,
+}
+
 /// Applies the edits of one pass, in the order the user made them.
-pub(crate) fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, edits: Vec<TimelineEdit>) {
+pub(crate) fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, edits: Vec<TimelineEdit>, release: Release) {
     app.tl.preview = app.tl.preview.next(app, &edits);
     // The lanes drew this pass before their gesture edits arrived: the clips follow the pointer from the framework's own
     // gesture, the transitions from the preview just folded. The pass runs again, with no gesture edits, to draw them together.
@@ -27,13 +35,13 @@ pub(crate) fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, edits: Vec<Time
         ctx.request_discard("the timeline preview follows the gesture");
     }
     for edit in &edits {
-        apply_one(app, ctx, edit);
+        apply_one(app, ctx, edit, release);
     }
 }
 
-fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, edit: &TimelineEdit) {
+fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, edit: &TimelineEdit, release: Release) {
     match edit {
-        TimelineEdit::Clip(event) => clip(app, event),
+        TimelineEdit::Clip(event) => clip(app, event, release),
         TimelineEdit::Playhead(event) => playhead(app, event),
         TimelineEdit::WorkArea(event) => work_area(app, event),
         TimelineEdit::MarkerSpan(event) => {
@@ -157,7 +165,16 @@ fn split_captions(seq: Option<&Sequence>, ids: impl IntoIterator<Item = u64>) ->
     ids.into_iter().partition(|id| !seq.is_some_and(|s| is_caption(s, *id)))
 }
 
-fn clip(app: &mut FilmcraftApp, event: &EditEvent<ClipEdit>) {
+/// Whether a move released past the Timeline's tracks adds a track of its kind: a video clip released above them, or an
+/// audio clip released below them. The panel only offers a new track inside its panes, so the app decides it here.
+fn released_beyond_tracks(app: &FilmcraftApp, clips: &[craft::timeline::ClipId], release: Release) -> bool {
+    let Some(seq) = app.session.active_sequence() else { return false };
+    let Some((track, _)) = clips.first().and_then(|c| seq.find_item(ClipId(c.0))) else { return false };
+    let video = seq.video_tracks.iter().any(|t| t.id == track);
+    matches!((video, release), (true, Release::Above) | (false, Release::Below))
+}
+
+fn clip(app: &mut FilmcraftApp, event: &EditEvent<ClipEdit>, release: Release) {
     match event {
         // a running drag is previewed, not applied
         EditEvent::Begin { .. } | EditEvent::Update { .. } | EditEvent::Cancel { .. } => {
@@ -168,7 +185,8 @@ fn clip(app: &mut FilmcraftApp, event: &EditEvent<ClipEdit>) {
     let Some(edit) = committed(event) else { return };
     match edit {
         ClipEdit::Move { clips, delta, track_delta, new_track, copy, insert, .. } => {
-            if *delta == Tick::ZERO && *track_delta == 0 && !*new_track {
+            let new_track = *new_track || released_beyond_tracks(app, clips, release);
+            if *delta == Tick::ZERO && *track_delta == 0 && !new_track {
                 return;
             }
             let (copy, insert) = (*copy, *insert);
@@ -188,7 +206,7 @@ fn clip(app: &mut FilmcraftApp, event: &EditEvent<ClipEdit>) {
                     .iter()
                     .filter_map(|c| {
                         let (tid, it) = seq.find_item(ClipId(*c))?;
-                        let to = if *new_track { json!("new") } else { json!(shift_track(seq, tid, *track_delta).unwrap_or(tid).0) };
+                        let to = if new_track { json!("new") } else { json!(shift_track(seq, tid, *track_delta).unwrap_or(tid).0) };
                         Some(json!({"clip": c, "track": to, "time": (it.start + *delta).max(Tick::ZERO).0}))
                     })
                     .collect();

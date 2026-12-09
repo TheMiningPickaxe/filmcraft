@@ -53,7 +53,7 @@ impl FilmcraftApp {
         if let Some(title) = &self.holds.title_override {
             return title.clone();
         }
-        if self.session.is_dirty() { tlf!("{name} - Edited", name = self.session.project.name) } else { self.session.project.name.clone() }
+        if self.session.has_unsaved_changes() { tlf!("{name} - Edited", name = self.session.project.name) } else { self.session.project.name.clone() }
     }
 
     /// Top-level UI pass: honor the injected panic test hook, then lay out the window on one

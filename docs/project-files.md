@@ -276,6 +276,13 @@ Premiere's auto-save can lose up to one interval of work. FilmCraft also keeps a
   `<data dir>/Recovery/<started>-<pid>[-<n>]/snapshot.fcproj`, plus `session.json` (time, revision, project
   name and path). It is written about 1 s after the last edit, or after at most
   `recoveryIntervalSeconds` while edits keep coming. Saving the project deletes the snapshot.
+- Dirty-project recovery snapshots contain project content and the current Timeline view. If only
+  the view changes afterward, its compact latest state is stored in the journal metadata and
+  overlaid on that snapshot during recovery. A clean project's unsaved view is journaled separately
+  as compact view data tied to the saved project's fingerprint; it prompts for saving but is not
+  offered as unsaved content after an unexpected exit.
+  Older journals without the content-dirty field are treated as dirty for compatibility, while
+  clean view-only journals are removed during stale-session cleanup.
 - Each running FilmCraft holds an OS file lock on `<session>/lock`. When the process dies (crash,
   `kill -9`, power loss) the OS releases the lock.
 - At startup, every other session directory whose lock can be taken and that has a snapshot is a

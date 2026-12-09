@@ -12,7 +12,7 @@
 //!   `{id, label, path, shortcut, enabled, checked?, params?}`
 //! - `ui.inspect`: UI state, keyboard focus and the open dialogs
 //! - `ui.elements {prefix?}`: the keyed nodes of the window's access tree, `{id, rect, label}`
-//! - `ui.set {tool?, workspace?, mode?, theme?, focused?, playbackRes?, timeline?:{pps,scroll}, …}`;
+//! - `ui.set {tool?, workspace?, mode?, theme?, focused?, playbackRes?, timeline?:{pps,scroll,positionIndicator}, timelineSettings?:{smoothAnimations,maxZoomLevel}, …}`;
 //!   the hold keys go to `control_holds::set`
 //! - `ui.panel.show {panel}` / `ui.panel.close {panel}`, `ui.docking`, `perf.stats`
 //! - `ui.click`, `ui.move`, `ui.wheel`, `ui.key`, `ui.release`, `ui.type`, `ui.ime`, `ui.drop`,
@@ -413,7 +413,10 @@ fn handle_ui_set(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Resu
         app.ui.program.res =
             PlaybackRes::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(r) || format!("{x:?}").eq_ignore_ascii_case(r)).unwrap_or(app.ui.program.res);
     }
+    app.sync_timeline_view();
     set_timeline(app, p)?;
+    set_timeline_settings(app, p)?;
+    app.acknowledge_timeline_view();
     if let Some(q) = s("effectsSearch") {
         app.ui.effects_search = q.to_string();
     }
@@ -505,6 +508,22 @@ fn set_chrome(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Result<
 /// waveforms and the thumbnail mode.
 fn set_timeline(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
     let Some(tl) = p.get("timeline") else { return Ok(()) };
+    // Validate every fallible field before changing any state, so a bad value leaves the other requested
+    // view fields unapplied.
+    for field in ["videoTrackHeight", "audioTrackHeight"] {
+        if let Some(value) = tl.get(field).and_then(Value::as_f64)
+            && (!value.is_finite() || !(8.0..=600.0).contains(&value))
+        {
+            return Err(format!("timeline.{field} must be a finite number between 8 and 600"));
+        }
+    }
+    let previous_position_indicator = app.session.state.timeline_ui.show_position_indicator;
+    if let Some(show) = tl.get("positionIndicator").and_then(Value::as_bool) {
+        app.session.state.timeline_ui.show_position_indicator = show;
+    }
+    if app.session.state.timeline_ui.show_position_indicator != previous_position_indicator {
+        app.session.project_view_changed();
+    }
     if let Some(v) = tl.get("pps").and_then(Value::as_f64) {
         app.ui.timeline.time.points_per_second = v.clamp(craft::timeline::TimeView::MIN_ZOOM, craft::timeline::TimeView::MAX_ZOOM);
     }
@@ -544,6 +563,39 @@ fn set_timeline(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
         if let Some(mode) = mode {
             app.ui.timeline.thumbnail_mode = mode;
         }
+    }
+    Ok(())
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TimelineSettingsPatch {
+    #[serde(rename = "smoothAnimations")]
+    smooth_animations: Option<bool>,
+    #[serde(rename = "maxZoomLevel")]
+    max_zoom_level: Option<f64>,
+}
+
+/// Apply project-scoped Timeline settings that automation can also change through the controls.
+fn set_timeline_settings(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
+    let Some(value) = p.get("timelineSettings") else { return Ok(()) };
+    let patch: TimelineSettingsPatch = serde_json::from_value(value.clone()).map_err(|e| format!("timelineSettings: {e}"))?;
+    if let Some(seconds) = patch.max_zoom_level
+        && (!seconds.is_finite() || !(0.05..=3.0).contains(&seconds))
+    {
+        return Err("timelineSettings.maxZoomLevel must be a finite number between 0.05 and 3 seconds".into());
+    }
+    let before = app.session.state.timeline_ui.clone();
+    if let Some(smooth) = patch.smooth_animations {
+        app.session.state.timeline_ui.smooth_animations = smooth;
+    }
+    if let Some(seconds) = patch.max_zoom_level {
+        app.session.state.timeline_ui.max_zoom_seconds = seconds;
+        app.session.state.timeline_ui.max_zoom_last_custom = seconds;
+        app.session.state.timeline_ui.max_zoom_custom = true;
+    }
+    if app.session.state.timeline_ui != before {
+        app.session.project_view_changed();
     }
     Ok(())
 }

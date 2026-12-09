@@ -126,7 +126,8 @@ impl Bridge {
 
     /// Report changes in the session's dirty state to the host.
     pub fn sync(&self, session: &Session) {
-        self.host.post_dirty(session.is_dirty());
+        self.flush_saves(session);
+        self.host.post_dirty(session.has_unsaved_changes());
     }
 
     pub fn post_ready(&self) {

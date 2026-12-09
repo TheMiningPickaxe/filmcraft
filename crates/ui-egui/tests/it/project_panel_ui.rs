@@ -653,7 +653,9 @@ fn file_dialog_import_uses_shown_bin_unless_explicit() {
         let bin = d.app().session.project.root.find_bin(filmcraft_project::BinId(expected)).unwrap();
         assert!(bin.children.contains(&BinEntry::Item(item)), "expected bin {expected}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+    // The driver holds the imported media open; release it before the folder goes (Windows refuses to remove a folder with open files).
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1039,7 +1041,9 @@ fn background_activation_imports(audio_on_timeline: bool) {
     let item = *d.app().session.project.items.keys().find(|item| !before.contains(item)).unwrap();
     assert_eq!(d.app().session.project.root.parent_of(item), Some(filmcraft_project::BinId(bin)));
     assert_eq!(*d.app().session.active_sequence().unwrap(), timeline_before, "import does not place the file on the Timeline");
-    std::fs::remove_dir_all(dir).unwrap();
+    // The driver holds the imported media open; release it before the folder goes (Windows refuses to remove a folder with open files).
+    drop(d);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A bin window's own Import, from its background menu or a double-click on its background, imports into the bin the

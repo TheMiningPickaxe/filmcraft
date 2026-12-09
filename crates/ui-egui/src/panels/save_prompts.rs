@@ -23,6 +23,13 @@ pub(crate) enum After {
     },
     /// Restore the saved project.
     Revert,
+    /// Replace the project with a new one (New, Demo or Template) by running `command` with `params`.
+    Replace {
+        /// The project-creation command.
+        command: String,
+        /// Its parameters.
+        params: Value,
+    },
 }
 
 /// The decision and its pending operation.
@@ -38,7 +45,7 @@ fn scope_of(after: &After) -> CloseScope {
     match after {
         After::Quit => CloseScope::Quit,
         After::Revert => CloseScope::Revert,
-        After::Close | After::Open { .. } => CloseScope::Close,
+        After::Close | After::Open { .. } | After::Replace { .. } => CloseScope::Close,
     }
 }
 
@@ -58,14 +65,17 @@ fn open(app: &mut FilmcraftApp, ctx: &egui::Context, after: After, guard: CloseG
         After::Quit => "quit",
         After::Open { .. } => "openProject",
         After::Revert => "revert",
+        After::Replace { .. } => "replaceProject",
     };
     let mut dialog = UnsavedChangesDialog::new(scope, &name).automation_key(key);
     if scope != CloseScope::Revert {
         // Production's Save Project stood 360 points across, less its margins.
-        dialog = dialog
-            .title(tl!("Save Project"))
-            .message(tlf!("Save changes to “{name}” before closing?", name))
-            .box_width(craft::ui::contract::LeastWidth::Points(344));
+        let question = if matches!(after, After::Replace { .. }) {
+            tlf!("Save changes to “{name}” before replacing it?", name)
+        } else {
+            tlf!("Save changes to “{name}” before closing?", name)
+        };
+        dialog = dialog.title(tl!("Save Project")).message(question).box_width(craft::ui::contract::LeastWidth::Points(344));
     }
     if let Some(reason) = reason {
         dialog = dialog.reason(reason);
@@ -86,7 +96,12 @@ pub(crate) fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, param
     if id == "file.open" {
         return params.get("path").and_then(Value::as_str).and_then(|path| ask_before_open(app, ctx, path, false));
     }
-    if !params.as_object().is_none_or(|p| p.is_empty()) || !app.session.is_dirty() {
+    // A script's `engine.execute` replaces the project as it asks (the snapshot's contract): only a menu, shortcut or
+    // `ui.menu.invoke` asks first.
+    if !app.engine_call && matches!(id, "file.newProject" | "file.openDemoProject" | "file.newProjectFromTemplate") {
+        return ask_before_replace(app, ctx, id, params);
+    }
+    if !params.as_object().is_none_or(|p| p.is_empty()) || !app.session.has_unsaved_changes() {
         return None;
     }
     match id {
@@ -107,16 +122,32 @@ pub(crate) fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, param
 
 /// Asks before replacing a dirty project, or returns `None` when it is clean.
 pub(crate) fn ask_before_open(app: &mut FilmcraftApp, ctx: &egui::Context, path: &str, edit_after_open: bool) -> Option<Result<Value, String>> {
-    if !app.session.is_dirty() {
+    if !app.session.has_unsaved_changes() {
         return None;
     }
     ask(app, ctx, After::Open { path: path.into(), edit_after_open });
     Some(Ok(json!({"dialog": "openProject"})))
 }
 
+/// Asks before New, Demo or Template replaces an unsaved project. `None` lets the command run at once when there is
+/// nothing to save or discard, or when a template command lacks the template it needs.
+pub(crate) fn ask_before_replace(app: &mut FilmcraftApp, ctx: &egui::Context, command: &str, params: &Value) -> Option<Result<Value, String>> {
+    if command == "file.newProjectFromTemplate" && params.get("template").and_then(Value::as_str).is_none() {
+        return None;
+    }
+    // A view-only change on the never-saved empty placeholder has no project contents to lose. Identify that document
+    // by its path and contents, never by its user-visible name.
+    let empty_placeholder = app.session.path.is_none() && app.session.project.items.is_empty() && app.session.project.sequences().next().is_none();
+    if !app.session.has_unsaved_changes() || empty_placeholder {
+        return None;
+    }
+    ask(app, ctx, After::Replace { command: command.into(), params: params.clone() });
+    Some(Ok(json!({"dialog": "replaceProject"})))
+}
+
 /// Holds a window close until the save decision is answered.
 pub(crate) fn intercept_quit(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
-    if app.quit_confirmed || !app.session.is_dirty() {
+    if app.quit_confirmed || !app.session.has_unsaved_changes() {
         return false;
     }
     if !app.save_prompt.as_ref().is_some_and(|p| p.after == After::Quit) {
@@ -141,7 +172,7 @@ fn finish(app: &mut FilmcraftApp, ctx: &egui::Context, after: After) {
             }
         }
         After::Quit => {
-            if app.session.is_dirty()
+            if app.session.has_unsaved_changes()
                 && let Err(e) = app.session.execute("file.closeProject", json!({"force": true}))
             {
                 app.ui.status = e.to_string();
@@ -154,6 +185,18 @@ fn finish(app: &mut FilmcraftApp, ctx: &egui::Context, after: After) {
             Ok(_) => {}
             Err(e) => app.ui.status = e.to_string(),
         },
+        After::Replace { command, mut params } => {
+            // Save or Don't Save is the UI's confirmation for the engine's guard against replacing an unsaved template
+            // project; direct automation keeps the guard.
+            if command == "file.newProjectFromTemplate"
+                && let Some(object) = params.as_object_mut()
+            {
+                object.insert("force".into(), json!(true));
+            }
+            if let Err(e) = app.session.execute(&command, params) {
+                app.ui.status = e.to_string();
+            }
+        }
         After::Revert => {}
     }
 }
@@ -213,7 +256,7 @@ pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     None
                 };
                 match result {
-                    Some(Ok(_)) if !app.session.is_dirty() => {
+                    Some(Ok(_)) if !app.session.has_unsaved_changes() => {
                         prompt.guard.saved();
                         finish(app, &context, prompt.after);
                     }
@@ -229,7 +272,7 @@ pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
             });
         }
         GuardStep::Save(_) => match app.session.execute("file.save", json!({})) {
-            Ok(_) if !app.session.is_dirty() => {
+            Ok(_) if !app.session.has_unsaved_changes() => {
                 prompt.guard.saved();
                 finish(app, ctx, prompt.after);
             }
@@ -257,8 +300,20 @@ mod tests {
     fn every_command_with_a_save_prompt_can_be_bound() {
         super::super::clip_dialogs::tests::assert_dialog_commands_bindable(
             "save prompts",
-            |id| matches!(id, "file.closeProject" | "file.closeAllProjects" | "file.open" | "file.revert"),
-            &[],
+            |id| {
+                matches!(
+                    id,
+                    "file.closeProject"
+                        | "file.closeAllProjects"
+                        | "file.open"
+                        | "file.revert"
+                        | "file.newProject"
+                        | "file.openDemoProject"
+                        | "file.newProjectFromTemplate"
+                )
+            },
+            // New from Template is reached only after its picker supplies the `template` parameter, so it cannot be bound alone.
+            &["file.newProjectFromTemplate"],
         );
     }
 }

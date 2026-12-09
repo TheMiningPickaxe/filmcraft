@@ -622,6 +622,11 @@ fn route(
     mut params: Value,
     pasted: Option<craft::ui::runtime::commands::ClipContent>,
 ) -> Result<Value, String> {
+    // Save commands may arrive after Timeline drawing changed the view but before the next normal sync pass.
+    // Checkpoint the view before the route executes, so the save carries it.
+    if matches!(id, "file.autoSaveNow" | "file.save" | "file.saveAs" | "file.saveCopy" | "file.saveAll") {
+        app.sync_timeline_view();
+    }
     app.ui.script.sync_project(&app.session.project_instance, &app.session.state.script_tabs);
     if let Some(command) = export_preview_command(app, id, &params) {
         return crate::panels::export_mode::preview_command(app, command, &params);
@@ -819,7 +824,7 @@ fn route(
             let source = targets_source(app, &params);
             params.as_object_mut().ok_or("command parameters must be an object")?.insert("target".into(), json!(if source { "source" } else { "program" }));
         }
-        if menu && params.get("path").is_none() {
+        if params.get("path").is_none() {
             return crate::panels::frame_export::open(app, ctx, &params);
         }
     }
@@ -836,6 +841,10 @@ fn route(
             app.ui.status = e.clone();
         }
         return r;
+    }
+    // Closing, opening, reverting and quitting decide on the view too: checkpoint it first.
+    if matches!(id, "file.closeProject" | "file.closeAllProjects" | "file.open" | "file.revert" | "app.quit") {
+        app.sync_timeline_view();
     }
     if menu && let Some(r) = crate::panels::clip_dialogs::route(app, ctx, id, &params) {
         return r;
@@ -1482,6 +1491,20 @@ pub fn external_commands() -> Vec<filmcraft_engine::shortcuts::CommandInfo> {
     use filmcraft_engine::shortcuts::CommandInfo;
     let mut v: Vec<CommandInfo> =
         UI_COMMANDS.iter().chain(crate::panels::keyboard::COMMANDS).map(|c| CommandInfo::new(c.id, c.label, c.menu, c.shortcut)).collect();
+    for (id, label, default) in [
+        ("timeline.sliderCenter", "Timeline Slider: Center on Playhead", Some("Double Click")),
+        ("timeline.sliderExplode", "Timeline Slider: Explode", Some("Triple Click")),
+        ("timeline.sliderAlternate", "Timeline Slider: Alternate Drag Speed", Some("Shift+Drag")),
+        ("timeline.trackSliderMirror", "Track Sliders: Mirror", Some("Double Click")),
+        ("timeline.trackSliderExplode", "Track Sliders: Explode", Some("Shift+Double Click")),
+        ("timeline.trackSliderAlternate", "Track Sliders: Alternate Drag Speed", Some("Shift+Drag")),
+        ("timeline.adjustTrackHeight", "Track Sliders: Adjust Track Height", Some("Shift+Scroll")),
+        ("timeline.fastScroll", "Timeline: Fast Scroll", None),
+        ("timeline.scrollTrackRows", "Track Sliders: Scroll Track Rows", Some("Ctrl+Scroll")),
+        ("timeline.zoomScroll", "Timeline: Zoom", Some("Alt+Scroll")),
+    ] {
+        v.push(CommandInfo::new(id, label, &["Timeline"], default));
+    }
     for p in PanelKind::ALL {
         v.push(CommandInfo::new(&panel_command_id(p), p.title(), &["Window"], p.window_shortcut()));
     }

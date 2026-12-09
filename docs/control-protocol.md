@@ -84,6 +84,14 @@ These limits also apply to the MCP bridge's `ui_click`, `ui_drag` and `ui_contro
 **Timeline thumbnails.** `ui.set {timeline: {thumbnails}}` sets the Timeline wrench menu's Show Video
 Thumbnails: `off`, `head`, `headAndTail` or `continuous`.
 
+**Project Timeline slider settings.** `ui.set {timelineSettings: {smoothAnimations?, maxZoomLevel?, zoomBarHidden?}}`
+sets project-scoped slider options. `smoothAnimations` and `zoomBarHidden` must be booleans;
+`maxZoomLevel` is the smallest visible duration in seconds and must be finite from 0.05 through
+3. Unknown keys, wrong types and out-of-range values return an error without applying any of the
+`timelineSettings` patch. `ui.inspect.timelineSettings` reads back these values as
+`{smoothAnimations, maxZoomLevel, zoomBarHidden, show_position_indicator}`. In the `ui.set.timeline`
+object, `positionIndicator` maps to the serialized project setting `show_position_indicator`.
+
 **Selection or explicit targets.** A command that acts on the selection is "not available right now" when
 nothing is selected. When `params` name the targets under a key the command documents (`clips` /
 `clip`: timeline clips of the active sequence, `items` / `item`: project items), enablement is

@@ -102,7 +102,7 @@ impl FormOwner for SaveArrangement {
     fn accept(&mut self, app: &mut FilmcraftApp, _: &egui::Context, result: &ParamResult) -> Accepted {
         let fields = &result.fields;
         if app.session.project.root.find_bin(filmcraft_project::BinId(self.bin)).is_none() {
-            app.ui.status = format!("no bin {}", self.bin);
+            app.ui.status = tlf!("No bin {id}", id = self.bin);
             return Accepted::Close;
         }
         let mut params = json!({"name": fields.text("name").unwrap_or_default(), "bin": self.bin});

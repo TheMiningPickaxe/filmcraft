@@ -20,10 +20,15 @@ driver! {
 
 impl Driver {
     fn demo() -> Self {
+        Self::open(demo_session())
+    }
+
+    /// The app on `session` in the usual window, with the file dialogs scripted.
+    fn open(session: filmcraft_engine::Session) -> Self {
         let files = Arc::new(ScriptedFiles::held());
         let installed = files.clone();
         let (tx, rx) = channel();
-        let app = FilmcraftApp::new(demo_session(), &egui::Context::default()).with_control(rx);
+        let app = FilmcraftApp::new(session, &egui::Context::default()).with_control(rx);
         let harness = builder().build_eframe(move |cc| {
             let mut services = filmcraft_ui_egui::framework::HostServices::headless();
             services.files = installed;
@@ -97,6 +102,9 @@ impl Driver {
         self.frames(3);
     }
 }
+
+#[path = "replace_project_prompt_ui.rs"]
+mod replace_project_prompt_ui;
 
 /// A folder for one test holding the demo project saved as `current.fcproj` and `other.fcproj`.
 /// The session is left on `current.fcproj` with nothing unsaved.
@@ -318,6 +326,30 @@ fn open_project_save_waits_for_a_save_dialog_answered_later() {
     assert!(late.is_file(), "the late answer saves the project");
     assert!(d.app().quit_confirmed, "and finishes the Quit prompt");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_a_project_prompts_for_unsaved_view_only_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("saved.fcproj").to_string_lossy().into_owned();
+    let mut d = Driver::demo();
+    d.exec("file.saveCopy", json!({"path": path}));
+    d.app().session.project_view_changed();
+    assert!(!d.app().session.is_dirty(), "the change is view-only");
+    assert!(d.app().session.has_unsaved_changes());
+
+    assert_eq!(d.menu("file.newProject"), json!({"dialog": "replaceProject"}));
+    d.click("replaceProject.cancel");
+    assert!(d.app().session.has_unsaved_changes(), "Cancel preserves view-only changes before New Project");
+
+    let invoke_open = |d: &mut Driver| d.ok("ui.menu.invoke", json!({"id": "file.open", "params": {"path": path}}));
+    assert_eq!(invoke_open(&mut d), json!({"dialog": "openProject"}));
+    d.click("openProject.cancel");
+    assert!(d.app().session.has_unsaved_changes(), "Cancel preserves the unsaved view state");
+
+    assert_eq!(invoke_open(&mut d), json!({"dialog": "openProject"}));
+    d.click("openProject.dontSave");
+    assert!(!d.app().session.has_unsaved_changes(), "Don't Save replaces the view state with the saved project");
 }
 
 #[test]

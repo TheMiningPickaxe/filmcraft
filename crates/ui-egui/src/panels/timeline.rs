@@ -239,6 +239,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(error) = &output.timecode_error {
         app.ui.status = craft::ui::runtime::env::Env::of(ui).words::<craft::timeline::ui::TimecodeWords>().message(error);
     }
-    edits::apply(app, &ctx, output.edits);
+    // The panel offers a new track only inside its panes; a gesture released past the Timeline's tracks reaches the app
+    // with where the pointer ended, so the app can add the track beyond them.
+    let release = ctx.input(|i| i.pointer.latest_pos()).map_or(edits::Release::Inside, |p| {
+        if p.y < response.rect.top() {
+            edits::Release::Above
+        } else if p.y > response.rect.bottom() {
+            edits::Release::Below
+        } else {
+            edits::Release::Inside
+        }
+    });
+    edits::apply(app, &ctx, output.edits, release);
     menus::show(app, ui, &response);
 }
