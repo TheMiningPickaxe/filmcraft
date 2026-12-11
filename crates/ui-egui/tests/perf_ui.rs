@@ -6,6 +6,9 @@
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
+#[path = "it/support.rs"]
+mod support;
+
 use crate::support::{Drive, build, builder, demo_session, driver, start};
 use egui_kittest::kittest::Queryable;
 use filmcraft_ui_egui::FilmcraftApp;

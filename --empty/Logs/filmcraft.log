@@ -1,0 +1,9 @@
+2026-11-29T03:58:53.333Z INFO  [main] filmcraft: FilmCraft 0.20.1 (windows x86_64)
+2026-11-29T03:58:53.334Z INFO  [main] filmcraft: log file D:\Other\FilmCraft-Build\--empty\Logs\filmcraft.log
+2026-11-29T03:58:53.334Z INFO  [main] filmcraft: hardware decoding: Available("Media Foundation")
+2026-11-29T03:58:53.334Z INFO  [nvenc-hevc-probe] filmcraft_platform::nvenc: no hardware HEVC encoder: no NVIDIA encoder driver
+2026-11-29T03:58:53.340Z WARN  [main] filmcraft::graphics::probe: graphics mode default: the last start passed its graphics test but never showed its window
+2026-11-29T03:58:53.340Z INFO  [main] filmcraft::graphics::probe: graphics test start: dx12
+2026-11-29T03:58:53.646Z INFO  [main] filmcraft::graphics::probe: graphics mode dx12 passed its test start on AMD Radeon RX 9070 XT (Dx12, 32.0.32015.7029)
+2026-11-29T03:58:53.647Z WARN  [main] filmcraft::graphics::probe: starting with graphics mode dx12 after its test start (`--graphics default` or the notice in the window goes back)
+2026-11-29T03:58:54.028Z INFO  [main] filmcraft::control_server: control server listening on 127.0.0.1:9876

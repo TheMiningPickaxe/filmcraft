@@ -1,0 +1,12 @@
+2026-11-29T03:43:36.046Z INFO  [main] filmcraft: FilmCraft 0.20.1 (windows x86_64)
+2026-11-29T03:43:36.056Z INFO  [main] filmcraft: log file D:\Other\FilmCraft-Build\--empty\Logs\filmcraft.log
+2026-11-29T03:43:36.056Z INFO  [main] filmcraft: hardware decoding: Available("Media Foundation")
+2026-11-29T03:43:36.058Z INFO  [nvenc-hevc-probe] filmcraft_platform::nvenc: no hardware HEVC encoder: no NVIDIA encoder driver
+2026-11-29T03:43:36.067Z INFO  [main] filmcraft::graphics::probe: graphics test start: default
+2026-11-29T03:43:36.373Z INFO  [main] filmcraft::graphics::probe: graphics mode default passed its test start on AMD Radeon RX 9070 XT (Vulkan, AMD proprietary driver 26.10.1 (LLPC))
+2026-11-29T03:43:36.404Z WARN  [main] wgpu_hal::vulkan::instance: GENERAL [Loader Message (0x0)]\n\twindows_read_data_files_in_registry: Registry lookup failed to get layer manifest files.
+2026-11-29T03:43:36.404Z WARN  [main] wgpu_hal::vulkan::instance: \tobjects: (type: INSTANCE, hndl: 0x2630c9045c0, name: ?)
+2026-11-29T03:43:36.567Z INFO  [main] filmcraft_gpu::adapter: graphics adapter available: "AMD Radeon RX 9070 XT" (Vulkan, discrete GPU, driver AMD proprietary driver 26.10.1 (LLPC), 69 features)
+2026-11-29T03:43:36.567Z INFO  [main] filmcraft_gpu::adapter: graphics adapter available: "AMD Radeon RX 9070 XT" (Dx12, discrete GPU, driver 32.0.32015.7029, 36 features, bus 0000:0b:00.0)
+2026-11-29T03:43:36.568Z INFO  [main] filmcraft_gpu::adapter: graphics adapter available: "Microsoft Basic Render Driver" (Dx12, software, driver 10.0.19041.5794, 35 features)
+2026-11-29T03:43:36.568Z INFO  [main] filmcraft_gpu::adapter: graphics adapter chosen: "AMD Radeon RX 9070 XT" (Vulkan, discrete GPU, driver AMD proprietary driver 26.10.1 (LLPC), 69 features)
