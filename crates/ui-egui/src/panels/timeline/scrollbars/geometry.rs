@@ -8,7 +8,8 @@ use crate::state::TimelineView;
 /// Pro's Timeline does the same (on a 6 s sequence its view stops with 00:10:06 at the right
 /// edge). The view cannot be scrolled past it and the scroll bar spans it.
 pub fn timeline_extent(sequence_seconds: f64) -> f64 {
-    sequence_seconds.max(0.0) + 600.0
+    // a bar hosted on another panel reaches only as far as its own range (see `host`)
+    (sequence_seconds.max(0.0) + super::host::extent_pad()).max(super::host::extent_floor())
 }
 
 /// The least `pps` (points a second) the Timeline zooms out to: its whole extent fits a view
@@ -39,7 +40,7 @@ pub fn scroll_to_reveal(ph: f64, scroll: f64, pps: f64, width: f64) -> Option<f6
 /// Explicit navigation reveals the playhead even when its time has not changed (#1188).
 #[cfg(test)]
 pub(crate) fn reveal_playhead(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let ph = app.session.playhead().seconds();
+    let ph = app.session.precise_playhead().seconds();
     let v = &mut app.ui.timeline;
     if let Some(scroll) = scroll_to_reveal(ph, v.target_scroll, v.target_pps, f64::from(app.last_timeline_width)) {
         app.tl.playback_auto_scroll = None;
@@ -65,6 +66,7 @@ pub(crate) fn clamp_zoom_to_width(v: &mut TimelineView, sequence_seconds: f64, w
     }
     let ceiling = max_pps(width, min_view_secs);
     let floor = min_pps(sequence_seconds, width).min(ceiling);
+    let (shown_before, target_before) = (v.pps, v.target_pps);
     // a zoom that this clamp applied earlier gives the request back unless something else changed it since
     if let Some((requested, applied)) = v.layout_clamp.take()
         && v.target_pps == applied
@@ -79,6 +81,15 @@ pub(crate) fn clamp_zoom_to_width(v: &mut TimelineView, sequence_seconds: f64, w
     v.pps = v.pps.clamp(floor, ceiling);
     if v.target_pps != requested {
         v.layout_clamp = Some((requested, v.target_pps));
+    }
+    // A zoom the limits changed keeps the middle of the view where it was, as a zoom does: the view neither slides nor
+    // leaves the playhead off the middle at the limit.
+    let w = f64::from(width);
+    if shown_before > 0.0 && v.pps > 0.0 && v.pps != shown_before {
+        v.scroll = (v.scroll + w / 2.0 * (1.0 / shown_before - 1.0 / v.pps)).max(0.0);
+    }
+    if target_before > 0.0 && v.target_pps > 0.0 && v.target_pps != target_before {
+        v.target_scroll = (v.target_scroll + w / 2.0 * (1.0 / target_before - 1.0 / v.target_pps)).max(0.0);
     }
 }
 

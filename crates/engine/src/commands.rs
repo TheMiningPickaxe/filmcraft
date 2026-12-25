@@ -102,7 +102,17 @@ pub fn command_specs() -> &'static [CommandSpec] {
 }
 
 pub fn find(id: &str) -> Option<&'static CommandSpec> {
-    command_specs().iter().find(|c| c.id == id)
+    // Looked up for every command on every frame (menu and shortcut states), so it is a table lookup, not a scan.
+    static INDEX: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut index = std::collections::HashMap::new();
+        for (position, spec) in command_specs().iter().enumerate() {
+            // the first command of an id wins, as a scan from the front gave
+            index.entry(spec.id).or_insert(position);
+        }
+        index
+    });
+    index.get(id).map(|&position| &command_specs()[position])
 }
 
 // ---------- enablement ----------
@@ -1797,9 +1807,11 @@ fn build() -> Vec<CommandSpec> {
             let fence_arc = s.project_file_fence.clone();
             let mut fence = fence_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::masks::discard_jobs(s);
+            crate::tracker::discard_jobs(s);
             s.project = std::sync::Arc::new(filmcraft_project::Project::new(&name));
             s.project_instance = std::sync::Arc::new(());
             s.document_epoch = s.document_epoch.wrapping_add(1);
+            s.new_epoch = Some(s.document_epoch);
             s.history = Default::default();
             s.history.limit = 200;
             s.state = crate::Session::default().state;
@@ -1911,6 +1923,9 @@ fn build() -> Vec<CommandSpec> {
                     }
                     if let (Some(c), Some(q)) = (track_type, pr.sequence_mut(id)) {
                         q.audio_tracks.iter_mut().for_each(|t| t.channels = c);
+                    }
+                    if let (Some(start), Some(q)) = (st2.timeline_ui.start_default, pr.sequence_mut(id)) {
+                        q.start_timecode = q.settings.frame_rate.frame_at(Tick(start));
                     }
                     st2.active_sequence = Some(id);
                     if !st2.open_sequences.contains(&id) {
@@ -3113,6 +3128,73 @@ fn build() -> Vec<CommandSpec> {
             crate::previews::delete(s, true)
         }),
         query!("sequence.renderBar", "Render Bar", "{}", |s, _| crate::previews::bar_json(s)),
+        // ================= Start Time =================
+        query!("sequence.startTime", "Start Time", "{}", |s, _| {
+            let item = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
+            let ui = &s.state.timeline_ui;
+            Ok(
+                json!({"frame": s.start_frame(item), "default": ui.start_default.is_some(), "fromFirstClip": ui.start_from_first_clip, "negatives": ui.start_negatives}),
+            )
+        }),
+        cmd!("sequence.setStartTime", "Set Start Time", [], None, r#"{"frame":i64}"#, has_seq, |s, p| {
+            const CMD: &str = "sequence.setStartTime";
+            let frame = p.get("frame").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "need `frame`"))?;
+            if frame < 0 && !s.state.timeline_ui.start_negatives {
+                return Err(bad(CMD, "turn on Negatives for a start time before zero"));
+            }
+            // a day either way is as far as a timecode goes
+            let rate = s.sequence_rate();
+            let day = rate.frame_at(Tick::from_seconds_f64(86_400.0));
+            if frame.unsigned_abs() > day.unsigned_abs() {
+                return Err(bad(CMD, "the start time must be within 24 hours of zero"));
+            }
+            s.edit_sequence("Set Start Time", |q, _, _| {
+                q.start_timecode = frame;
+                Ok(())
+            })?;
+            if s.state.timeline_ui.start_default.is_some() {
+                s.state.timeline_ui.start_default = Some(rate.tick_of(frame).0);
+                s.project_view_changed();
+            }
+            Ok(json!({"frame": frame}))
+        }),
+        cmd!("sequence.startTimeOptions", "Start Time Options", [], None, r#"{"default":bool?,"fromFirstClip":bool?,"negatives":bool?}"#, has_seq, |s, p| {
+            let start = s.state.active_sequence.map_or(0, |item| s.start_frame(item));
+            let rate = s.sequence_rate();
+            let ui = &mut s.state.timeline_ui;
+            if let Some(on) = bool_p(p, "default") {
+                ui.start_default = on.then(|| rate.tick_of(start).0);
+            }
+            if let Some(on) = bool_p(p, "fromFirstClip") {
+                ui.start_from_first_clip = on;
+            }
+            if let Some(on) = bool_p(p, "negatives") {
+                ui.start_negatives = on;
+            }
+            s.project_view_changed();
+            Ok(json!({}))
+        }),
+        cmd!("sequence.tabLabel", "Tab Label", [], None, r##"{"item":id?,"shown":bool?,"color":"#rrggbb"?}"##, has_seq, |s, p| {
+            const CMD: &str = "sequence.tabLabel";
+            let id = item_p(p, "item").or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
+            if s.project.sequence(id).is_none() {
+                return Err(bad(CMD, "that is not a sequence"));
+            }
+            let color = str_p(p, "color").map(str::to_ascii_lowercase);
+            if color.as_deref().is_some_and(|c| c.len() != 7 || !c.starts_with('#') || !c.bytes().skip(1).all(|b| b.is_ascii_hexdigit())) {
+                return Err(bad(CMD, "`color` is #rrggbb"));
+            }
+            let label = s.state.timeline_ui.tab_labels.entry(id.0).or_default();
+            // with nothing named, the label switches over
+            let toggle = color.is_none() && bool_p(p, "shown").is_none();
+            label.shown = bool_p(p, "shown").unwrap_or(label.shown != toggle);
+            if let Some(color) = color {
+                label.color = color;
+            }
+            let out = json!({"shown": label.shown, "color": label.color});
+            s.project_view_changed();
+            Ok(out)
+        }),
         // ================= Work area bar =================
         cmd!("sequence.workAreaBar", "Work Area Bar", [], None, r#"{"show":bool?}"#, has_seq, |s, p| {
             let shown = s.active_sequence().ok_or(EngineError::NoSequence)?.work_area.is_some();
@@ -3126,6 +3208,7 @@ fn build() -> Vec<CommandSpec> {
                 q.work_area = show.then(|| TimeRange::from_bounds(Tick::ZERO, q.duration().max(fd)));
                 Ok(())
             })?;
+            s.set_playhead(s.precise_playhead());
             Ok(json!({"show": show}))
         }),
         cmd!(
@@ -3160,6 +3243,7 @@ fn build() -> Vec<CommandSpec> {
                 q.work_area = Some(TimeRange::from_bounds(start, end));
                 Ok(())
             })?;
+            s.set_playhead(s.precise_playhead());
             Ok(json!({"start": start.0, "end": end.0}))
         }),
         cmd!("sequence.matchFrame", "Match Frame", ["Sequence"], Some("F"), "{}", has_seq, |s, _| {
@@ -3403,17 +3487,18 @@ fn build() -> Vec<CommandSpec> {
         cmd!("playhead.set", "Set Playhead", [], None, r#"{"time":ticks|"frame":i64|"seconds":f64|"timecode":str}"#, has_seq, |s, p| {
             let t = time_p(s, p, "").ok_or_else(|| bad("playhead.set", "need time/frame/seconds/timecode"))?;
             s.set_playhead(t);
-            Ok(json!({"time": s.playhead().0}))
+            Ok(json!({"time": s.precise_playhead().0}))
         }),
         cmd!("playhead.step", "Step Frames", [], None, r#"{"frames":i64}"#, has_seq, |s, p| {
             let n = p.get("frames").and_then(Value::as_i64).unwrap_or(1);
-            let r = s.sequence_rate();
-            let f = r.frame_at(s.playhead()).checked_add(n).ok_or_else(|| bad("playhead.step", "frame offset is too large"))?.max(0);
+            // a step is one frame, or one millisecond or sample while the Timeline counts in those
+            let r = s.playhead_rate();
+            let f = r.frame_at(s.precise_playhead()).checked_add(n).ok_or_else(|| bad("playhead.step", "frame offset is too large"))?.max(0);
             if f > r.frame_at(Tick::MAX) {
                 return Err(bad("playhead.step", "target frame exceeds the supported time range"));
             }
             s.set_playhead(r.tick_of(f));
-            Ok(json!({"frame": r.frame_at(s.playhead())}))
+            Ok(json!({"frame": s.sequence_rate().frame_at(s.playhead())}))
         }),
         cmd!("playhead.stepForward", "Step Forward One Frame", [], Some("Right"), "{}", has_seq, |s, _| s.execute("playhead.step", json!({"frames": 1}))),
         cmd!("playhead.stepBack", "Step Back One Frame", [], Some("Left"), "{}", has_seq, |s, _| s.execute("playhead.step", json!({"frames": -1}))),
@@ -3913,6 +3998,9 @@ fn build() -> Vec<CommandSpec> {
                         // intrinsic effects (Motion) are laid out in the sequence frame, as `reset_params` does
                         let frame = if def.intrinsic { (fw, fh) } else { size };
                         resolve_auto_points(&mut inst, frame, size);
+                        if def.id == filmcraft_project::effect::TRACKER {
+                            crate::tracker::size_for(&mut inst, size);
+                        }
                         // at the end of the stack, as in Premiere, so the indices already
                         // handed out (graphics.list effectIndex…) stay valid (#1879); the
                         // renderer applies the intrinsic ones after the standard ones anyway
@@ -3927,6 +4015,15 @@ fn build() -> Vec<CommandSpec> {
                 }
                 Ok(applied)
             })?;
+            // a new Tracker is selected, so a click on the picture places its points at once
+            if def.id == filmcraft_project::effect::TRACKER
+                && let Some(first) = applied.first()
+                && let (Some(clip), Some(index)) = (clip_p(first, "clip"), u64_p(first, "index"))
+            {
+                let effects = s.active_sequence().and_then(|q| q.find_item(clip)).map(|(_, it)| it.effects.clone()).unwrap_or_default();
+                s.state.selected_effect = crate::EffectSel::of(clip, &effects, index as usize);
+                s.state.selected_mask = None;
+            }
             Ok(json!({"applied": applied}))
         }),
         cmd!("effects.remove", "Remove Effect", [], None, r#"{"clip":id,"index":n}"#, has_seq, |s, p| {
@@ -4450,6 +4547,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::proxies::commands());
     v.extend(crate::project_manager::commands());
     v.extend(crate::masks::commands());
+    v.extend(crate::tracker::commands());
     v.extend(crate::presets::commands());
     v.extend(crate::export_tools::commands());
     v.extend(crate::transcript::commands());
@@ -4695,6 +4793,7 @@ fn set_work_area_point(s: &mut Session, p: &Value, is_in: bool) -> Result<Value>
         q.work_area = Some(TimeRange::from_bounds(start, end));
         Ok(())
     })?;
+    s.set_playhead(s.precise_playhead());
     Ok(json!({"start": start.0, "end": end.0}))
 }
 
@@ -5734,6 +5833,7 @@ fn open_project(s: &mut Session, path: &str, discard: bool) -> Result<Value> {
     // and it stays unsaved
     let backed = snapshot.is_none() || s.services.file_size(path).is_ok();
     crate::masks::discard_jobs(s);
+    crate::tracker::discard_jobs(s);
     install_project(s, loaded.project, Some(path.to_string()), backed);
     if let Some(view) = loaded.view {
         s.restore_project_view(view);

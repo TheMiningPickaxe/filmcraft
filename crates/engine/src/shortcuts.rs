@@ -79,6 +79,11 @@ const GESTURES_FILE: &str = "gestures.json";
 /// The earlier versions' active-set file, read when migrating.
 const ACTIVE_FILE: &str = "active.json";
 
+/// The pointer gesture `info` declares as its default (a Controls binding), if it has one.
+fn declared_gesture_of(info: &CommandInfo) -> Option<String> {
+    info.defaults.iter().find(|(keys, panel)| panel.is_none() && is_controls_gesture(keys)).map(|(keys, _)| keys.clone())
+}
+
 /// One binding of one command, flattened for conflict checks.
 #[derive(Clone, Debug)]
 pub struct FlatBinding {
@@ -1281,7 +1286,8 @@ impl Shortcuts {
             for (keys, panel) in self.for_command(&info.id) {
                 out.push(FlatBinding { command: info.id.to_string(), keys, panel });
             }
-            if let Some(gesture) = self.gestures.get(info.id.as_str()).cloned().or_else(|| self.declared_gesture(&info.id)).filter(|g| !g.is_empty()) {
+            // the declared default comes from `info` itself: looking the command up again would rebuild the whole catalog per command
+            if let Some(gesture) = self.gestures.get(info.id.as_str()).cloned().or_else(|| declared_gesture_of(&info)).filter(|g| !g.is_empty()) {
                 out.push(FlatBinding { command: info.id.to_string(), keys: gesture, panel: None });
             }
         }
@@ -1298,8 +1304,7 @@ impl Shortcuts {
 
     /// The pointer gesture a command declares as its default (Controls bindings), if it is one.
     fn declared_gesture(&self, id: &str) -> Option<String> {
-        let info = self.command(id)?;
-        info.defaults.iter().find(|(keys, panel)| panel.is_none() && is_controls_gesture(keys)).map(|(keys, _)| keys.clone())
+        declared_gesture_of(&self.command(id)?)
     }
 
     /// Assign a pointer gesture to a command exposed by a Controls binding.

@@ -224,14 +224,17 @@ fn choices(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, source_drag:
 
 fn timecode(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, strip: &StripCtx) {
     let prefix = monitor_view::prefix(which);
+    // the Program Monitor counts from the sequence's Start Time, as the Timeline does
+    let offset = if which == Which::Program { app.start_offset() } else { filmcraft_time::Tick::ZERO };
     let minimum = if which == Which::Program { filmcraft_time::Tick::ZERO } else { strip.origin };
-    let field = TimecodeField::new(tl!("Current Time"), Bind::given(strip.time), strip.format)
-        .min(minimum)
+    let field = TimecodeField::new(tl!("Current Time"), Bind::given(strip.time + offset), strip.format)
+        .min(minimum + offset)
         .look(FieldLook::Inline)
         .large()
         .automation_key(format!("{prefix}.timecode"))
         .show(ui);
     if let Some(time) = field.edit.events.landed() {
+        let time = *time - offset;
         // Source's clock keeps its own anchor and would put the old time back: it stops first, as Source's other
         // seeks do
         if which == Which::Source {

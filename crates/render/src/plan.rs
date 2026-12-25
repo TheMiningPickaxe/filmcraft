@@ -267,7 +267,7 @@ fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions) ->
     }
     let mut chain = Vec::new();
     for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
-        if !e.enabled {
+        if !e.enabled || filmcraft_project::effect::is_passthrough(&e.effect) {
             continue;
         }
         let masked = e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None);
@@ -357,7 +357,7 @@ fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, sc
     };
     it.effects
         .iter()
-        .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic))
+        .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::effect::is_passthrough(&e.effect))
         .map(|e| {
             let gpu = e.masks.iter().all(|m| m.mode == filmcraft_project::MaskMode::None) && crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str());
             if gpu { FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok) } else { None }

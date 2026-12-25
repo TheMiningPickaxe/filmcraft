@@ -109,8 +109,11 @@ fn recording_a_touch_pass_from_the_fader() {
     let a1 = d.strip("A1");
     let kfs = a1["lanes"]["volume"].as_array().unwrap().clone();
     assert!(kfs.len() >= 3, "{kfs:?}");
-    // the lane in the timeline: header button → Volume
-    d.click("timeline.track.A1.keyframes");
+    // the lane in the timeline: header menu → Show Keyframes → Volume
+    let patch = d.element("timeline.track.A1.sourcePatch").unwrap();
+    d.ok("ui.click", json!({"x": patch[0] - 4.0, "y": patch[1] + patch[3] * 0.5, "button": "right"}));
+    d.frames(3);
+    d.click("timeline.track.A1.menu.showKeyframes");
     d.click("timeline.track.A1.keyframes.volume");
     let ids = d.ids("timeline.track.A1.lane");
     assert!(ids.iter().any(|i| i == "timeline.track.A1.lane"), "{ids:?}");
@@ -283,7 +286,10 @@ fn track_keyframe_line_edits_reach_the_track_they_are_on() {
         d.exec("mixer.setKeyframe", json!({"strip": strip, "time": sec(t), "value": -10.0}));
     }
     d.exec("playhead.set", json!({"seconds": 6.0}));
-    d.click("timeline.track.A2.keyframes");
+    let patch = d.element("timeline.track.A2.sourcePatch").unwrap();
+    d.ok("ui.click", json!({"x": patch[0] - 4.0, "y": patch[1] + patch[3] * 0.5, "button": "right"}));
+    d.frames(3);
+    d.click("timeline.track.A2.menu.showKeyframes");
     d.click("timeline.track.A2.keyframes.volume");
     let keys = |d: &mut Driver, strip: &str| -> Vec<(i64, f64)> {
         let s = &d.harness.state().session;

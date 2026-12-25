@@ -69,6 +69,7 @@ pub mod source_monitor;
 pub mod speech_models;
 pub mod still_migration;
 pub mod sync;
+pub mod tracker;
 pub mod transcript;
 pub mod transcript_cache;
 pub mod transcript_long;
@@ -414,6 +415,10 @@ pub struct EditorState {
     pub timeline_ui: filmcraft_project::TimelineUiSettings,
     /// Playhead per sequence.
     pub playheads: std::collections::BTreeMap<ItemId, Tick>,
+    /// Where the playhead stands inside its frame while the Timeline counts milliseconds or samples (sequence, time).
+    /// `playheads` keeps the frame it is on, which is what edits use.
+    #[serde(skip)]
+    pub playhead_fine: Option<(ItemId, Tick)>,
     /// Item loaded in the Source monitor and its playhead (media time).
     pub source_item: Option<ItemId>,
     pub source_playhead: Tick,
@@ -562,6 +567,8 @@ pub struct Session {
     pub document_epoch: u64,
     /// The `document_epoch` the demo project (`file.openDemoProject`) was installed at; see [`Session::demo_open`].
     pub demo_epoch: Option<u64>,
+    /// The `document_epoch` a brand-new project was made at; see [`Session::new_project_open`].
+    pub new_epoch: Option<u64>,
     pub saved_revision: u64,
     /// Bumped when only the stored Timeline view (zoom, scroll, track heights) changes. It is
     /// NOT `revision`: per-frame view changes must not invalidate revision-keyed caches, and a
@@ -619,6 +626,8 @@ pub struct Session {
     pub media_jobs: Vec<proxies::PendingJob>,
     /// Mask tracking jobs whose keyframes are still being written.
     pub mask_jobs: Vec<masks::PendingTrack>,
+    /// Running Tracker effect jobs.
+    pub tracker_jobs: Vec<tracker::PendingPoints>,
     /// Scene Edit Detection jobs whose results are applied when they finish.
     pub scene_jobs: Vec<scene_detect::PendingScene>,
     /// Reads of files the pool opens anew that land when their job finishes
@@ -747,6 +756,7 @@ impl Session {
             revision: 1,
             document_epoch: 0,
             demo_epoch: None,
+            new_epoch: None,
             saved_revision: 1,
             view_epoch: 0,
             saved_view_epoch: 0,
@@ -781,6 +791,7 @@ impl Session {
             offline: Default::default(),
             media_jobs: Vec::new(),
             mask_jobs: Vec::new(),
+            tracker_jobs: Vec::new(),
             scene_jobs: Vec::new(),
             pending_reads: Vec::new(),
             presets: Default::default(),
@@ -945,6 +956,7 @@ impl Session {
     pub fn poll_persistence(&mut self) {
         proxies::poll(self);
         masks::poll(self);
+        tracker::poll(self);
         scene_detect::poll(self);
         self.poll_reads();
         export_tools::pump_queue(self, false);
@@ -1052,6 +1064,11 @@ impl Session {
         self.demo_epoch == Some(self.document_epoch) && self.path.is_none()
     }
 
+    /// The open project is a brand-new one, saved nowhere yet (`file.newProject` or a template).
+    pub fn new_project_open(&self) -> bool {
+        self.new_epoch == Some(self.document_epoch) && self.path.is_none()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
@@ -1075,6 +1092,9 @@ impl Session {
         // `poll_persistence`: apply background mask tracking before each command (#3302)
         if self.exec_depth == 0 && !self.mask_jobs.is_empty() {
             masks::poll(self);
+        }
+        if self.exec_depth == 0 && !self.tracker_jobs.is_empty() {
+            tracker::poll(self);
         }
         // and the reads a project opened started, so its proxies are read once proved current
         if self.exec_depth == 0 && !self.pending_reads.is_empty() {
@@ -1624,7 +1644,33 @@ impl Session {
         self.state.active_sequence.and_then(|s| self.state.playheads.get(&s).copied()).unwrap_or_default()
     }
 
+    /// The steps the playhead moves in: the active sequence's frames, milliseconds or audio samples.
+    pub fn playhead_rate(&self) -> FrameRate {
+        let units = self.state.timeline_ui.time_units;
+        self.active_sequence().map_or_else(Default::default, |q| units.rate(q.settings.frame_rate, q.settings.sample_rate))
+    }
+
+    /// The playhead as the Timeline shows it: its frame, or, counting milliseconds or samples, where it stands inside it.
+    pub fn precise_playhead(&self) -> Tick {
+        let frame = self.playhead();
+        match (self.state.playhead_fine, self.active_sequence()) {
+            (Some((s, t)), Some(q))
+                if self.state.timeline_ui.time_units != filmcraft_project::TimeUnits::Frames
+                    && Some(s) == self.state.active_sequence
+                    && q.settings.frame_rate.snap(t) == frame =>
+            {
+                t
+            }
+            _ => frame,
+        }
+    }
+
     pub fn set_playhead(&mut self, t: Tick) {
+        // with the Work Area Bar shown the playhead stays within it (a voice-over take still runs where it needs to)
+        let t = match self.active_sequence().and_then(|q| q.work_area) {
+            Some(area) if !self.voiceover.recording() => t.min(area.end()).max(area.start),
+            _ => t,
+        };
         self.set_playhead_inner(t, true);
     }
 
@@ -1637,8 +1683,11 @@ impl Session {
         if let Some(s) = self.state.active_sequence {
             let rate = self.active_sequence().map(|s| s.settings.frame_rate).unwrap_or_default();
             let playhead = rate.snap(t.max(Tick::ZERO));
-            let changed = self.state.playheads.get(&s).copied().unwrap_or_default() != playhead;
+            let fine = (self.state.timeline_ui.time_units != filmcraft_project::TimeUnits::Frames)
+                .then(|| (s, self.playhead_rate().snap(t.max(Tick::ZERO)).max(playhead)));
+            let changed = self.state.playheads.get(&s).copied().unwrap_or_default() != playhead || self.state.playhead_fine != fine;
             self.state.playheads.insert(s, playhead);
+            self.state.playhead_fine = fine;
             if changed && user_edit {
                 self.view_changed();
                 self.sync_persistence();
@@ -1647,6 +1696,28 @@ impl Session {
                 sequence_tools::select_under_playhead(self);
             }
         }
+    }
+
+    /// The timecode of sequence `item`'s first frame, in its frames: its Start Time, or with Set by First Clip the
+    /// source timecode of its first clip; never before zero without Negatives.
+    pub fn start_frame(&self, item: ItemId) -> i64 {
+        let Some(q) = self.project.sequence(item) else { return 0 };
+        let ui = &self.state.timeline_ui;
+        let frame = if ui.start_from_first_clip {
+            fn first(tracks: &[filmcraft_project::Track]) -> Option<&filmcraft_project::TrackItem> {
+                tracks.iter().flat_map(|t| t.items.iter()).min_by_key(|i| i.start)
+            }
+            first(&q.video_tracks)
+                .or_else(|| first(&q.audio_tracks))
+                .and_then(|clip| {
+                    let (_, media, _) = self.project.resolve_media(clip.item)?;
+                    Some(q.settings.frame_rate.frame_at(media.timecode_start() + clip.source_time_at(clip.start)))
+                })
+                .unwrap_or(0)
+        } else {
+            q.start_timecode
+        };
+        if ui.start_negatives { frame } else { frame.max(0) }
     }
 
     pub fn sequence_rate(&self) -> FrameRate {

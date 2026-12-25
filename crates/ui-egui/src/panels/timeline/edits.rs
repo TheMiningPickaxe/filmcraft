@@ -4,7 +4,7 @@
 //! channel. Gestures with a running value go through `value_edit::run`, which owns the undo mark. Nothing is stored
 //! across passes: a pass applies only the edits it received.
 
-use craft::behavior::{ColumnWidth, EditEvent, SelectionChange};
+use craft::behavior::{EditEvent, SelectionChange};
 use craft::timeline::ui::{DragEvent, LineOwner, MarkerEdit, TimelineEdit, TrackSwitch, TransitionEdit, ValueLineEdit};
 use craft::timeline::{ClipEdge, ClipEdit, TrimKind};
 use filmcraft_project::mixer::LANE_VOLUME;
@@ -58,21 +58,25 @@ fn overflow_new_tracks(app: &FilmcraftApp, ctx: &egui::Context, edits: &mut [Tim
     }
 }
 
+/// Marker `id` was dragged to `start` with `duration`. The drag is in ticks; a moved start lands on a frame, as a marker
+/// added at the playhead does (#1348). A start the gesture left alone (an end-handle drag) stays exactly where it was,
+/// even between frames.
+pub(super) fn move_marker(app: &mut FilmcraftApp, id: u64, start: Tick, duration: Tick) {
+    let Some(seq) = app.session.active_sequence() else { return };
+    let rate = seq.settings.frame_rate;
+    let unmoved = seq.markers.iter().any(|m| m.id.0 == id && m.start == start);
+    let start = if unmoved { start } else { rate.snap_nearest(start).max(Tick::ZERO) };
+    exec(app, "markers.edit", json!({"marker": id, "time": start.0, "durationFrames": rate.frame_at(duration)}));
+}
+
 fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, edit: &TimelineEdit) {
     match edit {
         TimelineEdit::Clip(event) => clip(app, ctx, event),
         TimelineEdit::Playhead(event) => playhead(app, event),
         TimelineEdit::WorkArea(event) => work_area(app, event),
         TimelineEdit::MarkerSpan(event) => {
-            // The strip drags in ticks; a moved start lands on a frame, as a marker added at the playhead does (#1348).
-            // A start the gesture left alone (an end-handle drag) stays exactly where it was, even between frames.
-            if let Some(span) = committed(event)
-                && let Some(seq) = app.session.active_sequence()
-            {
-                let rate = seq.settings.frame_rate;
-                let unmoved = seq.markers.iter().any(|m| m.id.0 == span.id.0 && m.start == span.start);
-                let start = if unmoved { span.start } else { rate.snap_nearest(span.start).max(Tick::ZERO) };
-                exec(app, "markers.edit", json!({"marker": span.id.0, "time": start.0, "durationFrames": rate.frame_at(span.duration)}));
+            if let Some(span) = committed(event) {
+                move_marker(app, span.id.0, span.start, span.duration);
             }
         }
         TimelineEdit::Marker(marker) => match marker {
@@ -98,30 +102,15 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, edit: &TimelineEdit) {
             let name = label.and_then(|c| filmcraft_project::Label::ALL.get(c.0 as usize).map(|l| l.name())).unwrap_or("");
             exec(app, "timeline.setTrack", json!({"track": track.0, "label": name}));
         }
-        // A cancelled drag goes back to the height the track had before it.
-        TimelineEdit::TrackHeight { track, height, from, .. } => {
-            let shown = match height {
-                DragEvent::Begin(h) | DragEvent::Update(h) | DragEvent::Commit(h) | DragEvent::Set(h) => Some(*h),
-                DragEvent::Cancel => Some(*from),
-                _ => None,
-            };
-            if let Some(h) = shown {
-                let video = app.session.active_sequence().and_then(|seq| seq.track(TrackId(track.0))).map(|t| t.kind == TrackKind::Video);
-                match video {
-                    Some(true) => app.ui.timeline.video_track_h = h,
-                    Some(false) => app.ui.timeline.audio_track_h = h,
-                    None => {}
-                }
-            }
-        }
-        TimelineEdit::HeaderWidth(event) => {
-            if let Some(ColumnWidth::Fixed(w)) = event.landed() {
-                app.ui.timeline.header_w = *w;
-            }
-        }
+        // the widget's own edge handles are not used: the lines between tracks are FilmCraft's (`sliders::track_lines`)
+        TimelineEdit::TrackHeight { .. } => {}
+        // the widget's own width handle is not used: the line beside the lanes is FilmCraft's (`headers::line`)
+        TimelineEdit::HeaderWidth(_) => {}
+        // the black line between the video and audio tracks moves the share of the room the two panes have; it changes
+        // no track's height (only the track sliders and their keys do)
         TimelineEdit::Divider(event) => {
             if let Some(share) = event.landed() {
-                app.ui.timeline.split = *share;
+                app.ui.timeline.split = super::sliders::split_of_widget_share(*share, app.tl.pane_room, super::sliders::master_h(app));
             }
         }
         TimelineEdit::Select { change, unlinked, .. } => select(app, change, *unlinked),
@@ -161,8 +150,16 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, edit: &TimelineEdit) {
     }
 }
 
+/// Counting milliseconds or samples, the widget proposes times between frames; clips still move and cut on frames.
+pub(super) fn on_frame(app: &FilmcraftApp, t: Tick) -> Tick {
+    match app.session.active_sequence() {
+        Some(seq) if app.session.state.timeline_ui.time_units != filmcraft_project::TimeUnits::Frames => seq.settings.frame_rate.snap_nearest(t),
+        _ => t,
+    }
+}
+
 /// Runs one engine command; its error goes to the status line.
-fn exec(app: &mut FilmcraftApp, command: &str, params: Value) {
+pub(super) fn exec(app: &mut FilmcraftApp, command: &str, params: Value) {
     if let Err(e) = app.session.execute(command, params) {
         app.ui.status = e.to_string();
     }
@@ -209,7 +206,7 @@ fn clip(app: &mut FilmcraftApp, ctx: &egui::Context, event: &EditEvent<ClipEdit>
     let press_x = app.tl.slip_press_x.take();
     match edit {
         ClipEdit::Move { clips, delta, track_delta, new_track, copy, insert, .. } => {
-            if *delta == Tick::ZERO && *track_delta == 0 && !*new_track {
+            if on_frame(app, *delta) == Tick::ZERO && *track_delta == 0 && !*new_track {
                 return;
             }
             let (copy, insert) = (*copy, *insert);
@@ -230,7 +227,7 @@ fn clip(app: &mut FilmcraftApp, ctx: &egui::Context, event: &EditEvent<ClipEdit>
                     .filter_map(|c| {
                         let (tid, it) = seq.find_item(ClipId(*c))?;
                         let to = if *new_track { json!("new") } else { json!(shift_track(seq, tid, *track_delta).unwrap_or(tid).0) };
-                        Some(json!({"clip": c, "track": to, "time": (it.start + *delta).max(Tick::ZERO).0}))
+                        Some(json!({"clip": c, "track": to, "time": (it.start + on_frame(app, *delta)).max(Tick::ZERO).0}))
                     })
                     .collect();
                 (moves, caption_ids)
@@ -239,7 +236,7 @@ fn clip(app: &mut FilmcraftApp, ctx: &egui::Context, event: &EditEvent<ClipEdit>
             if moves.is_empty() {
                 if !captions.is_empty() {
                     let command = if copying { "captions.duplicate" } else { "captions.move" };
-                    exec(app, command, json!({"captions": captions, "delta": delta.0}));
+                    exec(app, command, json!({"captions": captions, "delta": on_frame(app, *delta).0}));
                 }
                 return;
             }
@@ -247,6 +244,7 @@ fn clip(app: &mut FilmcraftApp, ctx: &egui::Context, event: &EditEvent<ClipEdit>
             exec(app, "timeline.move", json!({"moves": moves, "insert": insert, "linked": false, "copy": copying, "captions": captions}));
         }
         ClipEdit::Trim { clip, edge, kind, delta, linked, .. } => {
+            let delta = &on_frame(app, *delta);
             if *delta == Tick::ZERO {
                 return;
             }
@@ -270,23 +268,25 @@ fn clip(app: &mut FilmcraftApp, ctx: &egui::Context, event: &EditEvent<ClipEdit>
             }
         }
         ClipEdit::Roll { left, right, delta, .. } => {
+            let delta = &on_frame(app, *delta);
             if *delta != Tick::ZERO {
                 exec(app, "timeline.roll", json!({"left": left.0, "right": right.0, "delta": delta.0}));
             }
         }
         ClipEdit::Slip { clip, delta, .. } => {
-            let delta = &released_move(app, ctx, press_x).map_or(*delta, |moved| -moved);
+            let delta = &released_move(app, ctx, press_x).map_or(on_frame(app, *delta), |moved| -moved);
             if *delta != Tick::ZERO {
                 exec(app, "timeline.slip", json!({"clip": clip.0, "delta": delta.0}));
             }
         }
         ClipEdit::Slide { clip, delta, .. } => {
-            let delta = &released_move(app, ctx, press_x).unwrap_or(*delta);
+            let delta = &released_move(app, ctx, press_x).unwrap_or_else(|| on_frame(app, *delta));
             if *delta != Tick::ZERO {
                 exec(app, "timeline.slide", json!({"clip": clip.0, "delta": delta.0}));
             }
         }
         ClipEdit::Cut { clip, at, all_tracks, .. } => {
+            let at = &on_frame(app, *at);
             let caption = app.session.active_sequence().is_some_and(|seq| is_caption(seq, clip.0));
             match (caption, *all_tracks) {
                 (true, true) => exec(app, "captions.split", json!({"time": at.0})),
@@ -399,14 +399,14 @@ fn work_area(app: &mut FilmcraftApp, event: &DragEvent<craft::timeline::TimeRang
         DragEvent::Set(r) => (r, true),
         _ => return,
     };
-    let (start, end) = (range.start, if clamp { range.end().min(end_limit) } else { range.end() });
+    let (start, end) = (on_frame(app, range.start), if clamp { on_frame(app, range.end()).min(end_limit) } else { on_frame(app, range.end()) });
     // a double click past the end of the sequence leaves the bar as it is
     if end > start {
         exec(app, "sequence.setWorkArea", json!({"start": start.0, "end": end.0}));
     }
 }
 
-fn master_volume(app: &mut FilmcraftApp, event: &EditEvent<f32>) {
+pub(super) fn master_volume(app: &mut FilmcraftApp, event: &EditEvent<f32>) {
     let now = app.session.playhead();
     match event {
         EditEvent::Update { value, .. } => exec(app, "mixer.touch", json!({"strip": "Mix", "lane": LANE_VOLUME, "value": value, "time": now.0})),
@@ -422,9 +422,10 @@ fn transition(app: &mut FilmcraftApp, event: &EditEvent<TransitionEdit>) {
     let Some(edit) = committed(event) else { return };
     match edit {
         TransitionEdit::Span { id, span, .. } => {
-            exec(app, "sequence.setTransition", json!({"transition": id, "start": span.start.0, "duration": span.duration.0}));
+            exec(app, "sequence.setTransition", json!({"transition": id, "start": on_frame(app, span.start).0, "duration": on_frame(app, span.duration).0}));
         }
         TransitionEdit::Roll { id, delta, .. } => {
+            let delta = &on_frame(app, *delta);
             if *delta == Tick::ZERO {
                 return;
             }
@@ -441,7 +442,7 @@ fn transition(app: &mut FilmcraftApp, event: &EditEvent<TransitionEdit>) {
     }
 }
 
-fn switch_track(app: &mut FilmcraftApp, track: craft::timeline::TrackId, switch: TrackSwitch, value: bool, exclusive: bool) {
+pub(super) fn switch_track(app: &mut FilmcraftApp, track: craft::timeline::TrackId, switch: TrackSwitch, value: bool, exclusive: bool) {
     let Some(seq) = app.session.active_sequence() else { return };
     if seq.caption_tracks.iter().any(|t| t.id.0 == track.0) {
         let key = match switch {

@@ -59,6 +59,7 @@ pub mod exit_hook;
 /// Thumbnail textures kept before the least recently used are freed (each is up to 320 px wide).
 const MAX_THUMB_TEXTURES: usize = 512;
 
+pub mod frame_timing;
 pub mod frames;
 pub mod framework;
 pub mod graphics_notice;
@@ -66,11 +67,13 @@ pub mod header;
 pub mod i18n;
 pub mod jobs;
 pub mod links;
+mod menu_mark;
 pub mod menu_model;
 pub mod menus;
 pub mod native_dialogs;
 pub mod notices;
 pub mod os_window;
+mod panel_group;
 pub mod panels;
 pub mod perf;
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,6 +84,7 @@ pub mod sequence_tabs;
 mod shuttle;
 pub mod source_playback;
 pub mod state;
+mod tab_underline;
 pub mod updates_ui;
 mod value_edit;
 pub mod widgets;
@@ -281,6 +285,7 @@ pub struct FilmcraftApp {
     pub(crate) eyedropper: panels::eyedropper::EyedropperSession,
     /// The graphics tools' state.
     pub(crate) graphics_tools: panels::graphics::GraphicsTools,
+    pub(crate) tracker_tool: panels::tracker::TrackerTool,
     /// The suite's theme store.
     pub(crate) theme: craft::theme_store::SuiteClient,
     /// The command catalog last handed to the runtime and its `menus::catalog_generation`: rebuilt only when that moves.
@@ -290,6 +295,8 @@ pub struct FilmcraftApp {
     pub(crate) command_states: craft::ui::contract::Tracked<craft::ui::runtime::commands::CommandStates>,
     pub(crate) template_watch: craft::platform::watch::FileWatch<()>,
     pub ui: UiState,
+    /// The interface settings kept across projects and runs.
+    pub(crate) kept: panels::kept_settings::Keeper,
     // Kept for readers not yet migrated: app.hooks; remove when they migrate
     pub hooks: HostHooks,
     // Kept for readers not yet migrated: app.auto; remove when they migrate
@@ -428,6 +435,8 @@ pub struct FilmcraftApp {
     window_files: Vec<craft::ui::runtime::drag::OsFile>,
     timeline_view_last: Option<filmcraft_engine::project::SequenceView>,
     pub fps: f32,
+    /// The work and spacing of the latest frames (`perf.stats` → `ui`).
+    pub(crate) frame_timing: frame_timing::FrameTiming,
     last_time: f64,
     pub tl: panels::timeline::TlState,
     /// The audio meters' levels per strip.

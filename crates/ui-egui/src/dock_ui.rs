@@ -25,7 +25,24 @@ use egui::{Rect, Sense};
 use serde_json::{Value, json};
 
 use crate::dock::{self, LayoutExt as _, PanelKind};
+use crate::panel_group;
 use crate::{FilmcraftApp, panels};
+
+/// Where the focused panel's body was drawn this pass (the group is that and its tab row above).
+fn focused_body_key() -> egui::Id {
+    egui::Id::unique("filmcraft-focused-panel-body")
+}
+
+/// The outline of the focused panel's group: a line all the way round it, the tab row included, in the focus colour.
+fn paint_focused_outline(ui: &egui::Ui, dock: Rect) {
+    let Some(body) = ui.ctx().data(|d| d.get_temp::<Rect>(focused_body_key())).filter(|body| body.is_positive()) else { return };
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let sx = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let tokens = sx.tokens;
+    let group = Rect::from_min_max(egui::pos2(body.min.x, (body.min.y - tokens.size.panel_header).max(dock.min.y)), body.max);
+    let color = sx.color(tokens.color.line.focus).egui();
+    ui.painter().rect_stroke(group, 0.0, egui::Stroke::new(tokens.stroke.thin, color), egui::StrokeKind::Inside);
+}
 
 /// The label of the main window's dock area.
 pub(crate) const DOCK_KEY: &str = "Panels";
@@ -36,7 +53,7 @@ fn path_id(path: &[bool]) -> String {
 }
 
 /// FilmCraft's `window.panel.*` control commands: the docking vocabulary of its control channel.
-const PANEL_COMMANDS: [&str; 9] = [
+const PANEL_COMMANDS: [&str; 11] = [
     "window.panel.move",
     "window.panel.float",
     "window.panel.dock",
@@ -46,6 +63,8 @@ const PANEL_COMMANDS: [&str; 9] = [
     "window.panel.closeOthers",
     "window.panel.minimize",
     "window.panel.layout",
+    "window.panel.stacked",
+    "window.panel.solo",
 ];
 
 /// The panels' specs the dock area reads: each panel's tab title and the kind of OS window it
@@ -195,6 +214,32 @@ impl FilmcraftApp {
             return self.apply_dock(action);
         }
         let panel = panel_param(params, "panel")?.ok_or("missing panel")?;
+        match id {
+            "window.panel.stacked" => {
+                let on = params.get("stacked").and_then(Value::as_bool).unwrap_or_else(|| !panel_group::stacked(&self.ui.dock, panel));
+                return panel_group::set_stacked(self, panel, on);
+            }
+            "window.panel.solo" => {
+                let on = params.get("solo").and_then(Value::as_bool).unwrap_or_else(|| !panel_group::solo(self, panel));
+                return panel_group::set_solo(self, panel, on);
+            }
+            // Closing a group or the others in it takes a stacked group's sections too.
+            "window.panel.closeGroup" | "window.panel.closeOthers" => {
+                let mut doomed = panel_group::members(&self.ui.dock, panel);
+                if doomed.is_empty() {
+                    return Err(format!("the panel `{}` is not open", panel.id()));
+                }
+                if id == "window.panel.closeOthers" {
+                    doomed.retain(|other| *other != panel);
+                }
+                let mut list: Vec<_> = doomed.into_iter().map(Action::close).collect();
+                if params.get("keepTimeline").and_then(Value::as_bool) == Some(true) {
+                    list = list.into_iter().flat_map(|action| self.close_keeping_timeline(action)).collect();
+                }
+                return self.apply_dock_all(list);
+            }
+            _ => {}
+        }
         // A closed panel reopens through FilmCraft's own path: where it was, floating again if it
         // was closed floating (#1985).
         if id == "window.panel.activate" {
@@ -208,8 +253,6 @@ impl FilmcraftApp {
             "window.panel.float" if params.get("group").and_then(Value::as_bool) == Some(true) => Some(DockCommands::FloatGroup),
             "window.panel.float" => Some(DockCommands::FloatPanel),
             "window.panel.close" => Some(DockCommands::ClosePanel),
-            "window.panel.closeGroup" => Some(DockCommands::CloseGroup),
-            "window.panel.closeOthers" => Some(DockCommands::CloseOthers),
             "window.panel.minimize" => match params.get("minimized").and_then(Value::as_bool) {
                 Some(minimized) => return self.apply_dock(Action::set_minimized(panel, minimized)),
                 None => Some(DockCommands::ToggleMinimized),
@@ -278,6 +321,7 @@ impl FilmcraftApp {
             layout.apply(action.clone()).map_err(|error| error.to_string())?;
             check_last_docked(&before, action, &layout)?;
         }
+        panel_group::keep_solo(&self.ui.dock, &mut layout, &self.ui.solo_stacks);
         self.ui.dock = layout;
         self.ui.closed_floating = closed_floating;
         // As in production, an applied Activate brings its panel forward: for a panel in a
@@ -354,20 +398,26 @@ impl FilmcraftApp {
         // FilmCraft's window is all groups: drops on all four window edges, Ctrl/Cmd-drag undocks,
         // a release over no target cancels, and a floating window's title bar only moves it. The
         // groups' tabs are FilmCraft's: labels on the panel surface, the shown one underlined, and
-        // the panel menu button is production's ≡. The focused panel's group is outlined, as
-        // production framed it.
+        // the panel menu button is production's ≡. The focused panel's group is outlined all the way round,
+        // as production framed it (the dock's own outline is a rule across the top of the body: not used).
+        let env = craft::ui::runtime::env::Env::of(ui);
+        let mark = env.tokens.size.icon.md;
+        let style = craft::ui::style::StyleCx::of_env(&ctx, &env);
+        crate::tab_underline::expect(&ctx, style.color(style.tokens.color.text.normal).egui());
         let config = DockConfig::default()
             .tab_look(PanelTabLook::Underline)
-            .panel_menu_icon(craft::behavior::IconId::new("menu"))
+            .panel_menu_icon(crate::menu_mark::icon(mark, ctx.pixels_per_point()))
             // The three-line mark at the icon size, as production's 12 × 9 hamburger beside the tabs.
             .panel_menu_glyphs(craft::ui::style::GlyphRole::Tool)
-            .current_outline(true)
-            // Production's panel menus opened with Close Panel, Undock Panel and Maximize Frame, then the panel's rows.
+            .current_outline(false)
+            // The panels' menus open with Close Panel, Undock Panel and Panel Group Settings, then the panel's rows. The
+            // closing and maximizing rows are FilmCraft's own, under Panel Group Settings.
             .menu_order(craft::ui::docking::DockMenuOrder::DockFirst)
             .side_edge_zones(true)
             .new_dock_zones(false)
-            .maximize_item(true)
-            .close_others_item(true)
+            .close_menu_items(false)
+            .maximize_item(false)
+            .close_others_item(false)
             .float_on_empty_drop(false)
             .title_bar_docks(false)
             .wheel_selects_tabs(true);
@@ -376,7 +426,8 @@ impl FilmcraftApp {
         let focus = self.dock_focus_pass;
         let raise = self.dock_raise_pass;
         let focused = self.ui.focused;
-        let mut panels = FilmPanels { app: self, open, active, seq_events: Vec::new() };
+        ctx.data_mut(|d| d.insert_temp(focused_body_key(), Rect::NOTHING));
+        let mut panels = FilmPanels { app: self, open, active, seq_events: Vec::new(), own_header: false };
         let mut area = DockArea::new(DOCK_KEY, Bind::given(workspace), &specs, &mut panels, config).current_panel(focused);
         if let Some(panel) = maximized {
             area = area.maximized(panel);
@@ -388,6 +439,7 @@ impl FilmcraftApp {
             area = area.raise(panel);
         }
         let output = area.show(&mut child);
+        paint_focused_outline(&child, body);
         let FilmPanels { seq_events, .. } = panels;
         self.dock_specs = specs;
         self.dock_id = Some(output.response.id);
@@ -507,6 +559,8 @@ struct FilmPanels<'a> {
     active: Option<u64>,
     /// What the sequence tabs reported this pass.
     seq_events: Vec<DocumentTabsEvent<u64>>,
+    /// The Timeline is alone in its group with sequences open: its body draws its own header over the dock's.
+    own_header: bool,
 }
 
 impl FilmPanels<'_> {
@@ -514,51 +568,54 @@ impl FilmPanels<'_> {
     fn window_of(&self, panel: &PanelKind) -> Option<usize> {
         self.app.ui.dock.floating.iter().position(|window| window.contains(panel))
     }
-
-    /// The Timeline's rows: what the sequence and the track display offer, each keyed
-    /// `panel.menu.Timeline.<part>`.
-    fn timeline_rows(&self) -> Vec<PanelRow> {
-        let row = |part: &str, command: &str| PanelRow::keyed(part, PanelRow::Command(command.into()));
-        let mut rows = vec![
-            PanelRow::Separator,
-            row("revealSequence", "sequence.revealInProject"),
-            row("videoThumbnails", "timeline.videoThumbnails"),
-            row("audioWaveforms", "timeline.audioWaveforms"),
-            row("videoNames", "timeline.videoNames"),
-            row("audioNames", "timeline.audioNames"),
-            row("workAreaBar", "sequence.workAreaBar"),
-        ];
-        // The Timeline's tabs are its open sequences: its closing rows close the active one and keep the
-        // panel. Keyed as the dock's closing rows, they head the menu in their place (DockMenuOrder::DockFirst).
-        if self.app.session.state.active_sequence.is_some() {
-            rows.push(row("close", "sequence.close"));
-            rows.push(row("closeOthers", "sequence.closeOthers"));
-        }
-        rows
-    }
 }
 
 impl DockPanels<PanelKind> for FilmPanels<'_> {
     fn body(&mut self, panel: &PanelKind, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
         crate::framework::app_style(ui);
         let rect = ui.max_rect();
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("panel", panel.id())));
-        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let timeline = *panel == PanelKind::Timeline;
+        let mut content = rect;
+        let mut clip = ui.clip_rect();
+        // The Timeline's own header is lower than the dock's strip, and its body takes the room.
+        if timeline && self.own_header {
+            let trim = crate::sequence_tabs::body_trim(self.app, ui.ctx().pixels_per_point());
+            content.min.y -= trim;
+            clip.min.y -= trim;
+            let strip = Rect::from_min_max(egui::pos2(rect.left(), rect.top() - DockSizes::of(ui.ctx()).strip), rect.right_top());
+            let events = crate::sequence_tabs::header(self.app, ui, strip, &self.open, self.active);
+            if !ui.is_sizing_pass() {
+                self.seq_events.extend(events);
+            }
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).id_salt(("panel", panel.id())));
+        child.set_clip_rect(content.intersect(clip));
         // The Timeline is FilmCraft's document view: Tab stays in egui for it; the edit chords run as commands.
-        if *panel == PanelKind::Timeline {
+        if timeline {
             crate::framework::host_canvas(ui.ctx(), child.scope_id());
         }
-        panels::show(self.app, &mut child, *panel, rect);
+        panels::show(self.app, &mut child, *panel, content);
+        if timeline && !ui.is_sizing_pass() {
+            crate::sequence_tabs::menu(self.app, ui);
+        }
+        if *panel == self.app.ui.focused {
+            ui.ctx().data_mut(|d| d.insert_temp(focused_body_key(), rect));
+        }
         // The body fills its frame; allocating it lets a floated panel take its full size.
         ui.allocate_rect(rect, Sense::hover());
     }
 
-    /// The Timeline's sequence tabs, while it shows any, after the group's own tabs.
+    /// The Timeline's sequence tabs, while it shows any: after the group's own tabs where it shares a group, else in
+    /// the header its body draws.
     fn group_header(&mut self, panels: &[PanelKind], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
         if panels.get(active) != Some(&PanelKind::Timeline) || self.open.is_empty() {
             return;
         }
-        let events = crate::sequence_tabs::show(ui, self.app, &self.open, self.active);
+        if panels.len() == 1 {
+            self.own_header = true;
+            return;
+        }
+        let events = crate::sequence_tabs::show(self.app, ui, &self.open, self.active);
         // A sizing pass only measures the header: the events are the shown pass's.
         if !ui.is_sizing_pass() {
             self.seq_events.extend(events);
@@ -569,7 +626,8 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
     /// for it over production's tabs at the header's end); where the group's tabs need the room the sequence tabs keep
     /// at least two thirds of the line, as production capped them, and wide sequence tabs overflow within it.
     fn header_place(&self, panels: &[PanelKind], active: usize) -> HeaderPlace {
-        if panels.get(active) == Some(&PanelKind::Timeline) && !self.open.is_empty() { HeaderPlace::end(2.0 / 3.0) } else { HeaderPlace::Start }
+        let shared = panels.len() > 1 && panels.get(active) == Some(&PanelKind::Timeline) && !self.open.is_empty();
+        if shared { HeaderPlace::end(2.0 / 3.0) } else { HeaderPlace::Start }
     }
 
     fn source_key(&self, source: &SourceKind<PanelKind>) -> Option<Arc<str>> {
@@ -610,9 +668,16 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
 
     fn panel_rows(&mut self, panel: &PanelKind) -> Vec<PanelRow> {
         let app: &FilmcraftApp = self.app;
-        let mut rows = vec![PanelRow::Command("window.restoreWorkspace".into())];
+        // Alone with its sequence tabs the Timeline has no menu button of the dock's: each tab has its own.
+        if *panel == PanelKind::Timeline
+            && !self.open.is_empty()
+            && (panel_group::members(&app.ui.dock, *panel).len() == 1 || panel_group::stacked(&app.ui.dock, *panel))
+        {
+            return Vec::new();
+        }
+        let mut rows = panel_group::panel_rows(app, *panel);
+        let own = rows.len();
         match panel {
-            PanelKind::Timeline => rows.extend(self.timeline_rows()),
             PanelKind::History => rows.extend(panels::misc::history_panel_rows()),
             // Help's example monitor has its own Source menu while it shows (#5364).
             PanelKind::Source => rows.extend(panels::monitor::source_panel_rows(panels::script::visible_source(app))),
@@ -622,13 +687,10 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
             PanelKind::MediaBrowser => rows.extend(panels::media_browser::panel_rows(app)),
             _ => {}
         }
+        if rows.len() > own {
+            rows.insert(own, PanelRow::Separator);
+        }
         rows
-    }
-
-    fn show_dock_menu_command(&self, panel: &PanelKind, command: DockCommands) -> bool {
-        !(*panel == PanelKind::Timeline
-            && self.app.session.state.active_sequence.is_some()
-            && matches!(command, DockCommands::ClosePanel | DockCommands::CloseOthers))
     }
 }
 

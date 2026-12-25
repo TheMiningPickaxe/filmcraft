@@ -38,11 +38,9 @@ fn the_timeline_settings_menu_stays_open_while_options_are_toggled() {
     assert!(!d.has("timeline.settings.showThumbnails"), "a click away closes it");
 }
 
-/// The track sizes the window's tokens give, as the Timeline menu reads them (`TrackSizes::of(&Env::of(ui).tokens)`):
-/// the theme the app's suite selection shows, resolved under its appearance and FilmCraft's `sizes.json`.
-fn track_sizes(d: &Driver) -> craft::timeline::ui::stack::TrackSizes {
-    let ctx = &d.harness.ctx;
-    let app = d.harness.state();
+/// The track sizes a window's tokens give (`ctx` and the app it runs): the theme the app's suite selection shows,
+/// resolved under its appearance and FilmCraft's `sizes.json`.
+pub(crate) fn track_sizes_of(ctx: &egui::Context, app: &filmcraft_ui_egui::FilmcraftApp) -> craft::timeline::ui::stack::TrackSizes {
     let system = craft::ui::runtime::env::system_appearance(ctx);
     let root = filmcraft_ui_egui::appearance::app_root_env(app, &system);
     let themes = craft::theme::builtins();
@@ -50,33 +48,6 @@ fn track_sizes(d: &Driver) -> craft::timeline::ui::stack::TrackSizes {
     // the headless window installs no app id, so no app's pins
     let tokens = craft::ui::style::UiTokens::of_theme(theme, root.appearance(ctx), None, &root.sizes);
     craft::timeline::ui::stack::TrackSizes::of(&tokens)
-}
-
-/// Expand All Tracks sets both kinds of track to a video track's default height, Minimize All Tracks to the least a
-/// track can be.
-#[test]
-fn the_track_height_actions_set_both_heights_and_close_the_timeline_menu() {
-    let mut d = Driver::demo();
-    d.frames(2);
-    let sizes = track_sizes(&d);
-    for (action, height) in [("Expand All Tracks", sizes.video), ("Minimize All Tracks", sizes.least)] {
-        d.ok("ui.click", json!({"id": "timeline.toggle.settings"}));
-        d.frames(2);
-        assert!(d.has("timeline.settings.showThumbnails"), "the menu opened for {action}");
-        d.harness.get_by_label(action).click();
-        d.frames(3);
-        let timeline = &d.harness.state().ui.timeline;
-        if action == "Expand All Tracks" {
-            assert_eq!((timeline.video_track_h, timeline.audio_track_h), (height, height), "{action} sets both kinds to its height");
-        } else {
-            // Minimize stops at each pane's layout minimum (the framework Timeline's video and audio panes differ in height)
-            for (kind, shown) in [("video", timeline.video_track_h), ("audio", timeline.audio_track_h)] {
-                assert!(shown >= height && shown < sizes.video, "{action}: {kind} tracks reach their layout minimum: {shown}");
-            }
-        }
-        assert!(!d.has("timeline.settings.showThumbnails"), "{action} closes the menu");
-    }
-    assert!(sizes.least < sizes.video, "the premise: Minimize is smaller than Expand");
 }
 
 #[test]

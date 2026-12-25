@@ -202,6 +202,10 @@ pub struct Preferences {
     /// and `prefs.reset` refuse this section ([`crate::Session::set_agent_settings`] is the dialog's
     /// way in).
     pub integrations: Integrations,
+    /// The interface settings the app keeps across projects (the Timeline's, the sliders', the monitors'), in the
+    /// app's own layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<serde_json::Value>,
 }
 
 impl Default for Preferences {
@@ -224,6 +228,7 @@ impl Default for Preferences {
             plugins: Default::default(),
             timeline: Default::default(),
             trim: Default::default(),
+            interface: None,
             essential_sound: Default::default(),
             guides: Default::default(),
             voice_over: Default::default(),
@@ -743,7 +748,9 @@ fn select_recovery_pair(dir: &Path) -> Option<(PathBuf, JournalMeta)> {
     }
     best.or_else(|| {
         let legacy = |path: &Path, bytes: Option<&[u8]>| {
-            bytes.map(|bytes| (path.to_path_buf(), JournalMeta { dirty: true, snapshot_fingerprint: Some(snapshot_fingerprint(bytes)), ..JournalMeta::default() }))
+            bytes.map(|bytes| {
+                (path.to_path_buf(), JournalMeta { dirty: true, snapshot_fingerprint: Some(snapshot_fingerprint(bytes)), ..JournalMeta::default() })
+            })
         };
         legacy(&snap, snap_bytes.as_deref()).or_else(|| legacy(&previous_snap, previous_bytes.as_deref()))
     })
@@ -1902,7 +1909,13 @@ mod durability_tests {
         let project = Project::new("Snapshot A");
         let original_view = filmcraft_project::ProjectView::default();
         let snapshot = filmcraft_format::encode_with_view(&project, Some(&original_view), false);
-        write_recovery_pair(&session, &snapshot, &JournalMeta { dirty: true, generation: 1, bytes: snapshot.len(), ..JournalMeta::default() }, filmcraft_format::atomic_write).unwrap();
+        write_recovery_pair(
+            &session,
+            &snapshot,
+            &JournalMeta { dirty: true, generation: 1, bytes: snapshot.len(), ..JournalMeta::default() },
+            filmcraft_format::atomic_write,
+        )
+        .unwrap();
         let mut latest_view = original_view;
         latest_view.timeline_ui.inverted_controls = true;
         let mut metadata = metadata_for_snapshot(&snapshot, &session.join(META)).unwrap();

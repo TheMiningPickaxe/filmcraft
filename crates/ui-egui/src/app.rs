@@ -78,6 +78,7 @@ impl FilmcraftApp {
             mask_pen: None,
             eyedropper: Default::default(),
             graphics_tools: Default::default(),
+            tracker_tool: Default::default(),
             theme,
             catalog_cache: None,
             command_states: craft::ui::contract::Tracked::new(Default::default()),
@@ -86,6 +87,7 @@ impl FilmcraftApp {
                 move || ctx.request_repaint()
             })),
             ui: UiState { language, ..UiState::default() },
+            kept: Default::default(),
             // Kept for the readers listed at these fields in `FilmcraftApp`; remove when they migrate
             hooks: HostHooks::default(),
             auto: Default::default(),
@@ -147,6 +149,7 @@ impl FilmcraftApp {
             window_files: Vec::new(),
             timeline_view_last: None,
             fps: 60.0,
+            frame_timing: Default::default(),
             last_time: 0.0,
             tl: Default::default(),
             meters: Default::default(),
@@ -241,6 +244,13 @@ impl FilmcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_control_listener(mut self, listening: craft::automation::server::Listening) -> Self {
         self.control_listener = Some(listening);
+        self
+    }
+
+    /// Hold the window's frames to one even pace (the real window, not a test harness): a screen that adapts its refresh
+    /// rate to the frames it gets (FreeSync, G-Sync) shows uneven frames as a flicker of the grey areas.
+    pub fn with_frame_pacing(mut self, on: bool) -> Self {
+        self.frame_timing.pace(on);
         self
     }
 
@@ -478,12 +488,17 @@ impl FilmcraftApp {
             self.ui.script.sync_project(&self.session.project_instance, &self.session.state.script_tabs);
             panels::metadata::follow_selection(self, &ctx);
             self.handle_drops(&ctx);
+            let started = web_time::Instant::now();
             menu_model::sync(self, &ctx);
+            self.frame_timing.scope("menuSync", started.elapsed());
             self.scrub_audio(&ctx);
         }
         // A panic in one panel must not close the app (losing unsaved work) or leave a blank
         // window: catch it, keep the session, and say what happened.
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui))) {
+        let frame_started = web_time::Instant::now();
+        let framed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui)));
+        self.frame_timing.scope("frame", frame_started.elapsed());
+        if let Err(payload) = framed {
             // the hook's record of a panic, else the payload of an unwind that did not panic (`injected_fault`)
             let raised = payload.downcast_ref::<String>().cloned();
             self.ui_error = Some(craft::platform::logs::crash::take_last().or(raised).unwrap_or_else(|| "unknown error".into()));
@@ -526,7 +541,9 @@ impl eframe::App for FilmcraftApp {
     /// Under `--control-input-only` the runtime drops the window system's input
     /// (`WindowInput::Dropped`).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let started = web_time::Instant::now();
         crate::framework::before_input(ctx, self);
+        self.frame_timing.scope("hook.beforeInput", started.elapsed());
         self.native_window_focused = Some(raw_input.focused);
         crate::framework::restore_dropped_paste_press(ctx, raw_input);
         crate::framework::note_press_suffix(ctx, &raw_input.events);
@@ -535,7 +552,9 @@ impl eframe::App for FilmcraftApp {
 
     /// Eframe's hidden logic callback: run the logic pass. The root window's close path runs last.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let started = web_time::Instant::now();
         self.logic_inner(ctx);
+        self.frame_timing.scope("logic", started.elapsed());
         crate::framework::close_path(ctx, self);
     }
 
@@ -557,10 +576,17 @@ impl eframe::App for FilmcraftApp {
     /// Eframe's UI entry: hand the runtime the root's native window, draw `ui_inner`, then show the file panels the
     /// pass asked for.
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let first_pass = ui.ctx().current_pass_index() == 0;
+        if first_pass {
+            self.frame_timing.begin();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         crate::framework::before_ui(&ui.ctx().clone(), frame);
         self.ui_inner(ui, frame);
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_file_panels(ui.ctx(), frame);
+        if first_pass {
+            self.frame_timing.end();
+        }
     }
 }

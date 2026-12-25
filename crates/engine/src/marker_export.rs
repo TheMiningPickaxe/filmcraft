@@ -23,6 +23,7 @@ pub(crate) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(CMD, "need a non-empty `path` without NUL characters"))?;
     let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
     seq.settings.validate().map_err(|e| bad(CMD, e))?;
+    let start = s.state.active_sequence.map_or(0, |id| s.start_frame(id));
     let name = s.state.active_sequence.and_then(|id| s.project.item(id)).map(|i| i.name.as_str()).unwrap_or("Sequence");
     if seq.markers.len() > MAX_MARKERS {
         return Err(bad(CMD, "too many markers (maximum 100000)"));
@@ -54,7 +55,7 @@ pub(crate) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let end = m.start.0.checked_add(m.duration.0).ok_or_else(|| bad(CMD, format!("marker {} end overflows", m.id.0)))?;
         let tc = |t: Tick| -> Result<String> {
-            let frame = rate.frame_at(t).checked_add(seq.start_timecode).ok_or_else(|| bad(CMD, "sequence timecode overflows"))?;
+            let frame = rate.frame_at(t).checked_add(start).ok_or_else(|| bad(CMD, "sequence timecode overflows"))?;
             Ok(format_timecode_frames(frame, rate, seq.settings.drop_frame))
         };
         let fields = [

@@ -89,15 +89,15 @@ fn each_sequence_tab_keeps_its_own_zoom_scroll_and_track_heights() {
 }
 
 #[test]
-fn a_right_click_on_a_tab_shows_it_and_opens_its_menu() {
+fn a_right_click_on_a_tab_opens_its_menu_without_showing_it() {
     let mut d = Driver::new();
     let main = d.active();
     let (b, c) = (d.new_sequence("B"), d.new_sequence("C"));
     assert_eq!((d.open(), d.active()), (vec![main, b, c], c));
-    // Premiere: a right-click on a tab that is not shown shows it and opens the panel menu
+    // a right-click on a tab that is not shown opens its menu and keeps the shown one
     d.ok("ui.click", json!({"id": format!("timeline.tab.{b}"), "button": "right"}));
     d.frames(3);
-    assert_eq!(d.active(), b);
+    assert_eq!(d.active(), c);
     assert!(d.has("panel.menu.Timeline.close") && d.has("panel.menu.Timeline.closeOthers") && d.has("panel.menu.Timeline.revealSequence"));
     d.snapshot("timeline-tab-menu");
     d.click("panel.menu.Timeline.closeOthers");

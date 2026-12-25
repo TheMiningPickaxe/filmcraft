@@ -20,6 +20,11 @@
     "typography.message_title.line_height": 24
   },
   "compact": {
+    "size.icon.glyph_md": 14,
+    "size.icon.glyph_sm": 12,
+    "size.icon.lg": 22,
+    "size.icon.md": 18,
+    "size.icon.sm": 14,
     "size.bar.title": 38,
     "size.panel_header": 32,
     "size.row.item": 28,

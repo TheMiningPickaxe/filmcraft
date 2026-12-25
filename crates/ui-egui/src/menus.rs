@@ -38,6 +38,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("timeline.linkClip", "Link Clip", [], None),
     uic!("timeline.videoThumbnails", "Show Video Thumbnails", [], None),
     uic!("timeline.audioWaveforms", "Show Audio Waveforms", [], None),
+    uic!("timeline.rectifiedWaveforms", "Rectified Audio Waveforms", [], None),
     uic!("timeline.videoNames", "Show Video Names", [], None),
     uic!("timeline.audioNames", "Show Audio Names", [], None),
     uic!("window.restoreWorkspace", "Restore Workspace", [], None),
@@ -497,6 +498,7 @@ pub(crate) fn state_of(app: &FilmcraftApp, id: &str) -> (bool, Option<bool>) {
         "mixer.meterInputOnly" => Some(app.ui.mixer_meter_input_only),
         "timeline.videoThumbnails" => Some(timeline.show_thumbnails),
         "timeline.audioWaveforms" => Some(timeline.show_waveforms),
+        "timeline.rectifiedWaveforms" => Some(timeline.rectified_waveforms),
         "timeline.videoNames" => Some(timeline.show_video_names),
         "timeline.audioNames" => Some(timeline.show_audio_names),
         _ if id.starts_with("view.") => crate::panels::monitor_view::checked(app, id).or(crate::panels::menu_commands::checked(app, id)),
@@ -550,6 +552,7 @@ pub(crate) fn command_states(app: &FilmcraftApp) -> craft::ui::runtime::commands
     }
     crate::panels::media_browser::command_states(app, &mut states);
     crate::panels::project::command_states(app, &mut states);
+    crate::panel_group::command_states(app, &mut states);
     for id in &app.session.state.source_history {
         if app.session.project.item(*id).is_some() {
             let command = CommandRef::with_params("source.open", json!({"item": id.0, "ifDifferent": true}));
@@ -1108,6 +1111,10 @@ fn route_command(
                 "view.zoomOut" => TimeCommand::ZoomOut,
                 _ => TimeCommand::Fit,
             };
+            // with Playhead Centering on, a zoom leaves the playhead in the middle of the Timeline, and at once
+            if id != "view.zoomToSequence" && app.session.state.timeline_ui.playhead_centering {
+                crate::panels::timeline::begin_centred_zoom(app, ctx);
+            }
             let fired = craft::ui::runtime::commands::fire(ctx, command, craft::ui::runtime::commands::FireSource::Menu);
             if !fired {
                 return Err("there is no Timeline to zoom".into());
@@ -1129,10 +1136,11 @@ fn route_command(
             }
             return Ok(json!({"zoom": ctx.zoom_factor()}));
         }
-        "timeline.videoThumbnails" | "timeline.audioWaveforms" | "timeline.videoNames" | "timeline.audioNames" => {
+        "timeline.videoThumbnails" | "timeline.audioWaveforms" | "timeline.rectifiedWaveforms" | "timeline.videoNames" | "timeline.audioNames" => {
             let field = match id {
                 "timeline.videoThumbnails" => &mut app.ui.timeline.show_thumbnails,
                 "timeline.audioWaveforms" => &mut app.ui.timeline.show_waveforms,
+                "timeline.rectifiedWaveforms" => &mut app.ui.timeline.rectified_waveforms,
                 "timeline.videoNames" => &mut app.ui.timeline.show_video_names,
                 _ => &mut app.ui.timeline.show_audio_names,
             };

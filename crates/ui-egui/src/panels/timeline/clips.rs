@@ -12,11 +12,12 @@ use craft::timeline::ui::{ClipFace, eased_thumbnail_tiles};
 use craft::ui::primitives::{ContentPainterCx, HAlign, TextRun};
 use egui::{Color32, Rect, Shape, Stroke, pos2, vec2};
 use filmcraft_engine::sequence_tools::{DuplicateFrames, duplicate_frames};
-use filmcraft_project::{ClipId, ItemId, TrackItem, TrackKind};
+use filmcraft_project::{ClipId, ItemId, ItemKind, Marker, TrackItem, TrackKind};
 use filmcraft_time::{Tick, TimeRange};
 
 use super::waveforms::{self, Lane, Repaint};
 use crate::FilmcraftApp;
+use crate::panels::labels;
 
 /// The colours of the duplicate frame stripes, one per master clip with duplicate frames, in the order the clips appear
 /// in the sequence. They mark groups of data, as the label colours do, so they are an app palette and no theme role;
@@ -305,20 +306,58 @@ pub(super) fn paint(app: &FilmcraftApp, cx: &ContentPainterCx<'_>, face: &ClipFa
             && w > 3.0
             && let Some(peaks) = app.tl.peaks.peaks_for(app, Some(cx.painter.ctx()), it.item, it.audio_stream)
         {
-            waveforms::paint(cx, face, visible, it, peaks, app.ui.extras.dynamic_waveforms);
+            waveforms::paint(cx, face, visible, it, peaks, app.ui.extras.dynamic_waveforms, app.ui.timeline.rectified_waveforms);
         }
         let sx = cx.style_cx();
         let tokens = &sx.tokens;
-        // fx badge at the end of the name band: the warning tone for standard effects, quieter for changed intrinsics
-        if (it.has_standard_effects() || it.has_modified_intrinsics()) && w > 40.0 {
-            // The badge stands on the clip's label fill, as the lane paints it.
+        // the badges at the end of the name band, from its end: fx (the warning tone for standard effects, quieter for
+        // changed intrinsics), the proxy and the audio channels
+        let display = app.ui.timeline.display;
+        let item = app.session.project.item(it.item);
+        let media = item.and_then(|item| match &item.kind {
+            ItemKind::Media(media) => Some(media),
+            _ => None,
+        });
+        let mut badges: Vec<(String, bool)> = Vec::new();
+        if display.fx_badges && (it.has_standard_effects() || it.has_modified_intrinsics()) && w > 40.0 {
+            badges.push(("fx".to_owned(), it.has_standard_effects()));
+        }
+        if display.proxy_badges && media.is_some_and(|media| media.proxy.is_some()) && w > 90.0 {
+            badges.push((tl!("Proxy").to_owned(), false));
+        }
+        if display.audio_type_badges
+            && tr.kind == TrackKind::Audio
+            && w > 90.0
+            && let Some(stream) = media.and_then(|media| media.info.audio_streams.get(it.audio_stream))
+        {
+            let channels = match stream.channels {
+                1 => tl!("Mono").to_owned(),
+                2 => tl!("Stereo").to_owned(),
+                6 => "5.1".to_owned(),
+                count => tlf!("{count} ch", count = count),
+            };
+            badges.push((channels, false));
+        }
+        if !badges.is_empty() {
+            // The badges stand on the clip's label fill, as the lane paints it.
             let palette = super::label_palette(app).0;
             let fill = palette[usize::from(info.label.unwrap_or_default().0) % palette.len()];
-            let tone = fx_badge_ink(tokens, it.has_standard_effects(), fill.into(), sx.contrast());
-            let room = Rect::from_min_max(face.name_band.min, pos2(face.name_band.max.x - tokens.space.pad.control, face.name_band.max.y));
-            cx.with_draw(|draw| {
-                let _ = draw.text(room, &TextRun::new("fx").role(TypeRole::Caption).color(sx.color(tone)).align(HAlign::End));
-            });
+            let mut end = face.name_band.max.x - tokens.space.pad.control;
+            let width = |text: &str| cx.painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), Color32::WHITE).size().x;
+            let name_end = face.name_band.min.x + tokens.space.pad.control + width(info.name) + 6.0;
+            let badges: Vec<(f32, String, bool)> = badges.into_iter().map(|(text, standard)| (width(&text), text, standard)).collect();
+            for (text_width, text, standard) in badges {
+                // the fx badge always stands at the end; the others give way to the clip's name
+                if text != "fx" && end - text_width < name_end {
+                    break;
+                }
+                let tone = fx_badge_ink(tokens, standard, fill.into(), sx.contrast());
+                let room = Rect::from_min_max(face.name_band.min, pos2(end, face.name_band.max.y));
+                cx.with_draw(|draw| {
+                    let _ = draw.text(room, &TextRun::new(text.as_str()).role(TypeRole::Caption).color(sx.color(tone)).align(HAlign::End));
+                });
+                end -= text_width + 6.0;
+            }
         }
         // corner triangles where the clip reaches the media's first/last frame (no handles)
         let media_dur = app.session.project.item(it.item).map(|i| i.duration());
@@ -334,6 +373,31 @@ pub(super) fn paint(app: &FilmcraftApp, cx: &ContentPainterCx<'_>, face: &ClipFa
             cx.data_shapes([Shape::convex_polygon(vec![tr, tr + vec2(0.0, tri), tr - vec2(tri, 0.0)], white, Stroke::NONE)]);
         }
         let axis = Axis::of(info.range, body);
+        // the markers of the clip's own media, or of the sequence a nest shows, along its top
+        if display.clip_markers
+            && let Some(axis) = &axis
+            && it.speed.abs() > 1e-9
+        {
+            let markers: &[Marker] = match item.map(|item| &item.kind) {
+                Some(ItemKind::Media(media)) => &media.markers,
+                Some(ItemKind::Sequence(nested)) => &nested.markers,
+                _ => &[],
+            };
+            for marker in markers {
+                let from_start = if it.reverse { (it.source_out() - marker.start).0 } else { (marker.start - it.source_in).0 };
+                let offset = Tick((from_start as f64 / it.speed.abs()) as i64);
+                if offset < Tick::ZERO || offset >= it.duration {
+                    continue;
+                }
+                let color = labels::rgba(&app.session.prefs.labels, marker.color, marker.custom_color);
+                let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let color = Color32::from_rgb(byte(color.r), byte(color.g), byte(color.b));
+                let x = axis.x_of(info.range.start + offset);
+                let top = body.min.y;
+                let shape = vec![pos2(x - 3.5, top), pos2(x + 3.5, top), pos2(x + 3.5, top + 5.0), pos2(x, top + 9.0), pos2(x - 3.5, top + 5.0)];
+                cx.data_shapes([Shape::convex_polygon(shape, color, Stroke::new(1.0, Color32::from_black_alpha(160)))]);
+            }
+        }
         // a nest that runs past the end of its sequence's contents: that part is empty
         if previewed.is_none()
             && let (Some(empty), Some(axis)) = (empty_end(app, it), &axis)

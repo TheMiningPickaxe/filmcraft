@@ -1,18 +1,18 @@
 //! Track keyframes in the timeline.
 //!
 //! An audio track can show one of its automation lanes (Volume, Panner, Mute, send levels, insert
-//! parameters) instead of clip keyframes: the header's keyframe button picks it (Premiere's
-//! "Show Keyframes ▸ Track Keyframes"). The lane is drawn across the whole track as a value line with
+//! parameters) instead of clip keyframes: Show Keyframes in the header's right-click menu picks it.
+//! The lane is drawn across the whole track as a value line with
 //! keyframes; its edits go through `mixer.setKeyframe` / `mixer.moveKeyframe` / `mixer.deleteKeyframe`.
 //!
-//! Automation ids: `timeline.track.A1.keyframes` (the header button) with its menu entries
+//! Automation ids: `timeline.track.A1.menu.showKeyframes` (the submenu) with its entries
 //! (`timeline.track.A1.keyframes.<lane>`, `….clip`), `timeline.track.A1.lane` (the line) and
 //! `timeline.track.A1.lane.kf.<n>` (the keys).
 
 use craft::timeline::ValueKey;
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::menu::MenuItem;
-use egui::{Rect, Ui};
+use egui::Ui;
 use filmcraft_project::mixer::{FADER_MIN_DB, LANE_MUTE, LANE_PAN, LANE_VOLUME, lane_info, parse_fx_lane, send_lane};
 use filmcraft_project::{ParamKind, Track, TrackId};
 use filmcraft_time::Tick;
@@ -115,10 +115,9 @@ pub(super) fn track_line(tr: &Track, lane: &str, label: &str, end: Tick) -> Opti
     Some(LineData { points, keys, name: Some(name), key: format!("timeline.track.{label}.lane") })
 }
 
-/// The rows of the `keyframes` track action's menu of `track`: Clip Keyframes, then one row per lane of the track.
-/// `menus::show` calls it inside the menu it opens for a `MenuTarget::Keyframes` request, which `anchor` (the header
-/// button's rect) hangs from; a pick closes that menu.
-pub(crate) fn header_menu(app: &mut FilmcraftApp, ui: &mut Ui, track: TrackId, _anchor: Rect) {
+/// The rows of the Show Keyframes submenu of `track`'s header menu: Clip Keyframes, then one row per lane of the
+/// track; a pick closes the menu.
+pub(crate) fn header_menu(app: &mut FilmcraftApp, ui: &mut Ui, track: TrackId) {
     let Some((label, lanes)) = app.session.active_sequence().and_then(|seq| {
         let tr = seq.audio_tracks.iter().find(|t| t.id == track)?;
         Some((super::timeline::model::track_label(seq, track)?, lane_options(tr)))

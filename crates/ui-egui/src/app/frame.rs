@@ -10,6 +10,44 @@ use craft::ui::shell::{AppShell, ScreenMode};
 use super::{FilmcraftApp, Tick, header, panels, state, updates_ui};
 use crate::i18n::{I18N, lang};
 
+/// How long after the last input a window that is not in front still asks for the next frame at once.
+const STEADY_AFTER_INPUT: f64 = 1.5;
+
+/// Keeps frames coming one right after the other, at the screen's own pace, while the window is in front (and for a
+/// moment after the pointer or keys were used on one that is not). Frames asked for only by each input event and the
+/// easing it starts arrive unevenly (a burst, a gap, a burst); a screen that adapts its refresh rate to the frames it
+/// gets (FreeSync, G-Sync) shows that as a faint flicker of the grey areas, and shows it again each time the frames stop.
+/// A window behind others or minimized asks for nothing.
+fn steady_frames_after_input(ctx: &egui::Context, focused: bool) {
+    let key = egui::Id::unique("steadyFramesAfterInput");
+    // only what a person does counts: the window's own housekeeping events (focus, screenshots, accessibility) arrive
+    // without anyone using it
+    let (now, used) = ctx.input(|i| {
+        let touched = i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Touch { .. }
+            )
+        });
+        (i.time, touched || i.pointer.is_moving() || i.pointer.any_down())
+    });
+    let last: f64 = if used {
+        ctx.data_mut(|d| d.insert_temp(key, now));
+        now
+    } else {
+        ctx.data(|d| d.get_temp(key)).unwrap_or(f64::NEG_INFINITY)
+    };
+    if focused || now - last < STEADY_AFTER_INPUT {
+        ctx.request_repaint();
+    }
+}
+
 impl FilmcraftApp {
     // ---------------------------------------------------------------- frame
 
@@ -67,7 +105,10 @@ impl FilmcraftApp {
             crate::injected_fault("injected UI fault");
         }
         let ctx = ui.ctx().clone();
+        steady_frames_after_input(&ctx, self.native_window_focused == Some(true));
         self.settle_project_open();
+        panels::kept_settings::sync(self, &ctx);
+        panels::timeline::display::follow(self);
         // Text to Speech panel selection and its repaint cadence are presentation state; they do
         // not poll a background queue.
         panels::tts::follow_selection(self);
@@ -82,6 +123,7 @@ impl FilmcraftApp {
         let show_status_bar = self.ui.show_status_bar;
         let hint = if show_status_bar { self.status_text(ui) } else { String::new() };
         let job = self.running_job();
+        let tracking = job.as_ref().is_some_and(|job| self.session.tracker_jobs.iter().any(|t| t.job == job.id));
         // asked every frame though shown once a second: each call is also a reading of the job's speed
         let eta = job.as_ref().and_then(|job| job.progress.eta());
         let mut cancel_job = false;
@@ -94,7 +136,15 @@ impl FilmcraftApp {
         let shown = AppShell::new(WindowKey::main())
             .screen_mode(Bind::given(screen))
             .window_title(title)
-            .title_bar_if(show_header, |_: &FilmcraftApp| None, |ui, cx: &mut BodyCx<'_>, app: &mut FilmcraftApp| header::show(app, ui, cx))
+            .title_bar_if(
+                show_header,
+                |_: &FilmcraftApp| None,
+                |ui, cx: &mut BodyCx<'_>, app: &mut FilmcraftApp| {
+                    let started = web_time::Instant::now();
+                    header::show(app, ui, cx);
+                    app.frame_timing.scope("header", started.elapsed());
+                },
+            )
             .status(
                 show_status_bar,
                 |_: &FilmcraftApp| None,
@@ -111,7 +161,7 @@ impl FilmcraftApp {
                                 // a speech model download (G19): it is not an export
                                 tl!("Downloading").to_string()
                             } else {
-                                tl!("Exporting").to_string()
+                                if tracking { tl!("Tracking") } else { tl!("Exporting") }.to_string()
                             };
                             let progress = StatusProgress::new(format!("{verb}…"), Some(fraction))
                                 .remaining(eta)
@@ -140,7 +190,11 @@ impl FilmcraftApp {
                 let _ = DropVeil::new(tl!("Import").to_string()).positional().show_with_files(ui, |ui, files| {
                     dropped = files.map(|files| files.files.clone()).unwrap_or_default();
                     match app.ui.mode {
-                        state::Mode::Edit => app.dock_area(ui, rect),
+                        state::Mode::Edit => {
+                            let started = web_time::Instant::now();
+                            app.dock_area(ui, rect);
+                            app.frame_timing.scope("dock", started.elapsed());
+                        }
                         state::Mode::Home => panels::home::show(app, ui),
                         state::Mode::Import => panels::import_mode::show(app, ui),
                         state::Mode::Export => panels::export_mode::show(app, ui),
@@ -159,6 +213,9 @@ impl FilmcraftApp {
         // after the panels, so a Cancel pressed in this pass wins over a download finishing in it
         panels::speech_model::poll(self, &ctx);
         updates_ui::show(self, ui);
+        // what this pass changed is kept at once; a project it opened gets the kept settings before it is drawn
+        panels::kept_settings::sync(self, &ctx);
+        panels::timeline::display::follow(self);
 
         if cancel_job && let Some(job) = &job {
             job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -1,9 +1,11 @@
 use super::slider_controls::{SHIFT_CONTENT_RATE, SHIFT_THUMB_RATE};
 use super::{
-    Align2, CONTROLS_FLYOUT_W, Color32, CursorIcon, Drag, FilmcraftApp, MIN_THUMB_W, Rect, Sense, Tokens, alternate_down, close_zoombar_popup, controls_arrow,
-    controls_capturing, family_contains, family_reset, gesture, hover_flyout, matches_gesture, pos2, release_slider_cursor, settings_menu, settings_pill_row,
-    shift_drag_rate, vec2,
+    Align2, CONTROLS_FLYOUT_W, Color32, CursorIcon, Drag, FilmcraftApp, MIN_THUMB_W, Rect, Rows, Sense, Tokens, alternate_down, close_zoombar_popup,
+    controls_arrow, controls_capturing, family_contains, family_reset, gesture, hover_flyout, matches_gesture, pos2, release_slider_cursor, settings_menu,
+    settings_pill_row, shift_drag_rate, vec2,
 };
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::menu::MenuItem;
 
 const TRACK_SLIDER_W: f32 = 12.0;
 const TRACK_SLIDER_GAP: f32 = 2.5;
@@ -26,11 +28,12 @@ pub(in crate::panels::timeline) fn hidden_track_slider_settings_row(app: &mut Fi
     if !app.session.state.timeline_ui.track_slider_hidden {
         return;
     }
-    let settings = ui.button(tl!("Track Slider Settings"));
-    app.auto.add("timeline.trackSliderSettings", settings.rect, "Track Slider Settings");
-    if settings.clicked() {
+    let row = MenuItem::new(tl!("Track Slider Settings")).id_salt(super::super::menus::placed_salt(ui, "track-settings")).show(ui);
+    let rect = row.response.rect;
+    app.auto.add("timeline.trackSliderSettings", rect, "Track Slider Settings");
+    if row.ran {
         track_slider_state_reset(ctx);
-        app.tl.track_slider_settings_pos = Some(settings.rect.min);
+        app.tl.track_slider_settings_pos = Some(ctx.input(|i| i.pointer.interact_pos()).unwrap_or(rect.min));
         // The zoom and track settings menus are mutually exclusive.
         app.tl.zoombar_settings_pos = None;
         super::close_zoombar_popup(ctx);
@@ -42,9 +45,9 @@ pub(in crate::panels::timeline) fn hidden_track_slider_unhide_row(app: &mut Film
     if !app.session.state.timeline_ui.track_slider_hidden {
         return;
     }
-    let unhide = ui.button(tl!("Unhide Track Slider"));
-    app.auto.add("timeline.unhideTrackSlider", unhide.rect, "Unhide Track Slider");
-    if unhide.clicked() {
+    let row = MenuItem::new(tl!("Unhide Track Slider")).id_salt(super::super::menus::placed_salt(ui, "track-unhide")).show(ui);
+    app.auto.add("timeline.unhideTrackSlider", row.response.rect, "Unhide Track Slider");
+    if row.ran {
         set_track_slider_hidden(app, ctx, false);
         ui.close();
     }
@@ -61,14 +64,16 @@ pub(in crate::panels::timeline) fn track_slider_state_reset(ctx: &egui::Context)
 }
 
 /// Geometry and visibility inputs for drawing both side sliders.
-pub(in crate::panels::timeline) struct TrackSliderLayout {
+pub(in crate::panels::timeline) struct TrackSliderLayout<'a> {
     pub rect: Rect,
     pub video_area: Rect,
     pub audio_area: Rect,
     pub tracks_area: Rect,
-    pub split_y: f32,
-    pub nv: usize,
-    pub na: usize,
+    /// The black line's top and bottom: both sliders end the same distance from it.
+    pub band: (f32, f32),
+    /// Each pane's rows, from the black line outward.
+    pub video_rows: Rows<'a>,
+    pub audio_rows: Rows<'a>,
     pub min_v: f32,
     pub min_a: f32,
     pub bar_top: bool,
@@ -77,8 +82,8 @@ pub(in crate::panels::timeline) struct TrackSliderLayout {
 }
 
 /// Draw and handle both side track sliders in the Timeline's track pane.
-pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui: &mut egui::Ui, layout: TrackSliderLayout, t: &Tokens) -> bool {
-    let TrackSliderLayout { rect, video_area, audio_area, tracks_area, split_y, nv, na, min_v, min_a, bar_top, side_left, tracks_hidden } = layout;
+pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui: &mut egui::Ui, layout: TrackSliderLayout<'_>, t: &Tokens) -> bool {
+    let TrackSliderLayout { rect, video_area, audio_area, tracks_area, band, video_rows, audio_rows, min_v, min_a, bar_top, side_left, tracks_hidden } = layout;
     app.tl.track_slider_dragging = false;
     let mut on_side = false;
     if !tracks_hidden {
@@ -91,9 +96,9 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
         let shift_speed = app.session.state.timeline_ui.shift_drag_speed as f32;
         // A few points clear of the A/V divider's black band at each end, so the line never
         // clips over the sliders' rounded caps; the column sits against the body's edge --
-        // right normally, left (in front of the headers) with Alternate Slider Position.
+        // right normally, left (in the strip the Timeline reserves in front of the headers) with Alternate Slider Position.
         let (sx0, sx1) = if side_left {
-            (rect.min.x - TRACK_SLIDER_GAP - TRACK_SLIDER_W, rect.min.x - TRACK_SLIDER_GAP)
+            (rect.min.x + TRACK_SLIDER_GAP, rect.min.x + TRACK_SLIDER_GAP + TRACK_SLIDER_W)
         } else {
             (rect.max.x - TRACK_SLIDER_GAP - TRACK_SLIDER_W, rect.max.x - TRACK_SLIDER_GAP)
         };
@@ -112,9 +117,10 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
         };
         // Extend both sliders outward by half the Mix strip height. The pair stays centered
         // around the A/V divider, and the audio slider reaches through the Mix/master row.
-        let outer_extension = super::super::MASTER_H;
-        let vbar = Rect::from_min_max(pos2(sx0, video_area.min.y + outer - outer_extension), pos2(sx1, split_y - 3.0));
-        let abar = Rect::from_min_max(pos2(sx0, split_y + super::super::DIVIDER_H + 3.0), pos2(sx1, tracks_area.max.y - outer));
+        // none with the Mix row hidden: the sliders then end as far from the black line as each other
+        let outer_extension = if app.session.state.timeline_ui.mix_track_hidden { 0.0 } else { super::super::MASTER_H };
+        let vbar = Rect::from_min_max(pos2(sx0, video_area.min.y + outer - outer_extension), pos2(sx1, band.0));
+        let abar = Rect::from_min_max(pos2(sx0, band.1), pos2(sx1, tracks_area.max.y - outer));
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique("timeline-track-slider-video-rect"), vbar);
             d.insert_temp(egui::Id::unique("timeline-track-slider-audio-rect"), abar);
@@ -127,7 +133,7 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
             vbar,
             &mut app.ui.timeline.v_scroll,
             video_area.height(),
-            nv as f32 + 1.0 / 3.0,
+            video_rows,
             &mut app.ui.timeline.video_track_h,
             true,
             smooth,
@@ -145,7 +151,7 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
             abar,
             &mut app.ui.timeline.a_scroll,
             audio_area.height(),
-            na as f32 + 1.0 / 3.0,
+            audio_rows,
             &mut app.ui.timeline.audio_track_h,
             false,
             smooth,
@@ -168,7 +174,7 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
                 app.tl.zoombar_settings_pos = None;
                 super::close_zoombar_popup(&ctx);
                 track_slider_state_reset(&ctx);
-                app.tl.track_slider_settings_pos = Some(vthumb.min);
+                app.tl.track_slider_settings_pos = Some(ctx.input(|i| i.pointer.latest_pos()).unwrap_or(vthumb.min));
                 (0u8, 0u8)
             }
             _ => (vclicks, aclicks),
@@ -192,11 +198,11 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
             } else {
                 let source_h = if video { app.ui.timeline.video_track_h } else { app.ui.timeline.audio_track_h };
                 let win_o = if video { audio_area.height() } else { video_area.height() };
-                let slots = if video { na as f32 + 1.0 / 3.0 } else { nv as f32 + 1.0 / 3.0 };
+                let rows = if video { audio_rows } else { video_rows };
                 let source_min = if video { min_v } else { min_a };
                 let target_min = if video { min_a } else { min_v };
                 let h_new = if source_h <= source_min + 0.05 { target_min } else { source_h.max(target_min) };
-                let max_new = (slots * h_new - win_o).max(0.0);
+                let max_new = rows.max_scroll(h_new, win_o);
                 // Mirror the visible track index rather than the scroll fraction. The panes can
                 // have different heights and the video rows run in the opposite direction.
                 let mirrored_scroll = val_s / source_h.max(1e-6) * h_new;
@@ -304,8 +310,8 @@ fn fixed_edge_anchor(scroll: f32, window_h: f32, track_h: f32, outer: bool, offs
 }
 
 /// Scroll value that keeps a captured viewport edge at the same content coordinate.
-fn scroll_for_fixed_edge(anchor: f32, track_h: f32, window_h: f32, offset: f32, outer: bool) -> f32 {
-    anchor * track_h - if outer { offset } else { window_h + offset }
+fn scroll_for_fixed_edge(rows: Rows<'_>, anchor: f32, track_h: f32, window_h: f32, offset: f32, outer: bool) -> f32 {
+    rows.distance(anchor, track_h) - if outer { offset } else { window_h + offset }
 }
 
 /// Keep a real rendered row boundary when the viewport edge is already on one; otherwise keep
@@ -313,22 +319,21 @@ fn scroll_for_fixed_edge(anchor: f32, track_h: f32, window_h: f32, offset: f32, 
 /// the pane edge so its stroke is clipped; the audio inner handle accepts that inset when it
 /// captures the opposite physical boundary. Quantizing a mid-row edge to its nearest line can
 /// push it outside the legal scroll range after a resize and trap the opposite edge.
-fn capture_fixed_view_anchor(value: f32, window_h: f32, track_h: f32, outer: bool, row_edge_tolerance: f32) -> Option<(f32, f32, bool)> {
+fn capture_fixed_view_anchor(rows: Rows<'_>, value: f32, window_h: f32, track_h: f32, outer: bool, row_edge_tolerance: f32) -> Option<(f32, f32, bool)> {
     if !(value.is_finite() && window_h.is_finite() && track_h.is_finite() && track_h > 0.0) {
         return None;
     }
     let viewport_edge = if outer { value } else { value + window_h };
-    let raw_anchor = viewport_edge / track_h;
+    let raw_anchor = rows.position(viewport_edge, track_h);
     let nearest_line = raw_anchor.round();
-    let line_offset = nearest_line * track_h - viewport_edge;
+    let line_offset = rows.distance(nearest_line, track_h) - viewport_edge;
     let (anchor, offset) = if line_offset.abs() <= row_edge_tolerance { (nearest_line, line_offset) } else { (raw_anchor, 0.0) };
     (anchor.is_finite() && offset.is_finite()).then_some((anchor, offset, outer))
 }
 
 /// Exact track height for a snapped boundary while the opposite viewport edge is fixed.
-fn height_for_fixed_edge_detent(anchor: f32, window_h: f32, offset: f32, outer: bool, detent: f32) -> Option<f32> {
-    let (numerator, divisor) = if outer { (window_h - offset + 1.0, detent - anchor) } else { (window_h + offset + 1.0, anchor - detent) };
-    (numerator.is_finite() && divisor.is_finite() && numerator > 0.0 && divisor > 1e-6).then_some(numerator / divisor)
+fn height_for_fixed_edge_detent(rows: Rows<'_>, anchor: f32, window_h: f32, offset: f32, outer: bool, detent: f32) -> Option<f32> {
+    if outer { rows.height_between(anchor, detent, window_h - offset + 1.0) } else { rows.height_between(detent, anchor, window_h + offset + 1.0) }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -397,28 +402,28 @@ fn snap_edge_height(
     outer: bool,
     video_outer_edge: bool,
     audio_outer_edge: bool,
-    slots: f32,
+    rows: Rows<'_>,
     q_delta: f32,
     previous: Option<f32>,
 ) -> Option<(f32, f32)> {
-    let tracks = (slots - 1.0 / 3.0).round().max(1.0);
+    let tracks = rows.count().max(1.0);
+    // the position of the content's far end, the free third past the last track
+    let end = rows.end().max(1.0);
     let first = if outer { 1.0 } else { 0.0 };
-    let last = if outer { slots } else { (tracks - 1.0).max(0.0) };
+    let last = if outer { end } else { (tracks - 1.0).max(0.0) };
     let last_predecessor = if outer { (last - 1.0 / 3.0).round().min(last) } else { (last - 1.0).max(first) };
     let detent_height = |detent: f32| {
         // At the video pane's final one-third reveal, keep the row divider two points beyond
         // the edit area's clipped edge. A one-point clearance still let the white divider stroke
         // peek into the picture area. At audio outer detents the bottom-of-row stroke needs the
         // matching extra clearance below the audio clip; all other detents keep the old inset.
-        let offset = if video_outer_edge && outer && (detent - slots).abs() <= 0.01 { offset - 1.0 } else { offset };
-        let mut height = height_for_fixed_edge_detent(anchor, window_h, offset, outer, detent)?;
-        if audio_outer_edge && outer {
-            let divisor = detent - anchor;
-            if divisor <= 1e-6 {
-                return None;
-            }
-            height += 1.0 / divisor;
-        }
+        let offset = if video_outer_edge && outer && (detent - end).abs() <= 0.01 { offset - 1.0 } else { offset };
+        // the audio outer edge stands one point further past its line
+        let offset = if audio_outer_edge && outer { offset - 1.0 } else { offset };
+        let height = height_for_fixed_edge_detent(rows, anchor, window_h, offset, outer, detent)?;
+        // At the smallest track height zooming alone cannot bring the pane's first line to its inner edge: the tracks stay that
+        // small and the scroll goes to that line instead, so the frame does not come to rest through a track.
+        let height = if !outer && detent <= first && height < min_height { min_height } else { height };
         (height.is_finite() && height >= min_height && height <= max_height).then_some((height, detent))
     };
     if q_delta.abs() <= 0.0001
@@ -466,15 +471,24 @@ fn snap_edge_height(
         let distance = (q - *a).abs().total_cmp(&(q - *b).abs());
         if distance.is_eq() { if toward_high { b.total_cmp(a) } else { a.total_cmp(b) } } else { distance }
     });
-    for detent in candidates {
-        if detent < first || detent > last || (q - detent).abs() > 0.5 {
-            continue;
-        }
-        if let Some(result) = detent_height(detent) {
-            return Some(result);
-        }
+    // Nearest first. Where the nearest line cannot be reached (a track is already at the tallest the widget draws), the
+    // next one that can holds the frame, so it does not come to rest through a track.
+    candidates.into_iter().filter(|detent| *detent >= first && *detent <= last).find_map(detent_height)
+}
+
+/// The track height and scroll that put the pane's outer edge on the very end of the tracks, beside the fixed inner edge
+/// at `anchor`, which stands `offset` points from it.
+fn outer_end_stop(rows: Rows<'_>, anchor: f32, offset: f32, window_h: f32, video: bool, min_height: f32) -> Option<(f32, f32)> {
+    let end = rows.end().max(1.0);
+    // the outer edge stands a point past the last position, as the snapped drag leaves it
+    let height = height_for_fixed_edge_detent(rows, anchor, window_h, offset - 1.0, true, end)?.max(min_height);
+    let max_height = track_max_height(min_height).min(rows.most).max(min_height);
+    if !height.is_finite() || height > max_height {
+        return None;
     }
-    None
+    let scroll_offset = if video { offset - 1.0 } else { offset };
+    let scroll = scroll_for_fixed_edge(rows, anchor, height, window_h, scroll_offset, true).clamp(0.0, rows.max_scroll(height, window_h));
+    scroll.is_finite().then_some((height, scroll))
 }
 
 // These values form one resize calculation; keeping them explicit makes the geometry and
@@ -488,7 +502,7 @@ fn resize_track_edge(
     invert: bool,
     decouple: bool,
     value: f32,
-    slots: f32,
+    rows: Rows<'_>,
     window_h: f32,
     min_height: f32,
     bar: Rect,
@@ -498,16 +512,20 @@ fn resize_track_edge(
         return None;
     }
     let bar_h = bar.height();
-    let slots = slots.max(1.0);
     let min_height = min_height.max(0.0);
     let lo = min_thumb.min(bar_h);
-    let max_height = track_max_height(min_height).max(min_height);
+    // past the tallest row the widget draws, the tracks stop growing and no edge could follow its line
+    let max_height = track_max_height(min_height).min(rows.most).max(min_height);
     let visual_outer = (invert && state.mode == 1) || (!invert && state.mode == 2);
     let default_offset = 0.0;
     let (anchor, offset, outer) = state.view_anchor.map_or((None, default_offset, visual_outer), |(a, o, edge)| (Some(a), o, edge));
     let anchor_floor = anchor.map_or(min_height, |a| {
-        let (numerator, divisor) = if outer { (window_h + offset, slots - a) } else { (window_h - offset, a) };
-        if divisor > 1e-6 && numerator.is_finite() { (numerator / divisor).max(min_height) } else { max_height }
+        // the shortest tracks at which the content still fills the pane beside the fixed edge
+        let (span, from, to) = if outer { (window_h + offset, a, rows.end().max(1.0)) } else { (window_h - offset, 0.0, a) };
+        if !(to - from > 1e-6 && span.is_finite()) {
+            return max_height;
+        }
+        rows.height_between(from, to, span).map_or(min_height, |height| height.max(min_height))
     });
     let room = if !decouple {
         bar_h
@@ -537,9 +555,9 @@ fn resize_track_edge(
     let free_len = (base_len + speed * out).clamp(lo, hi);
     let height_of = |len: f32| track_height_of(len, bar_h, min_height).clamp(floor, max_height);
     let scroll_for = |height: f32, length: f32, edge_offset: f32| {
-        let max_scroll = (slots * height - window_h).max(0.0);
+        let max_scroll = rows.max_scroll(height, window_h);
         if let Some(a) = anchor {
-            scroll_for_fixed_edge(a, height, window_h, edge_offset, outer).clamp(0.0, max_scroll)
+            scroll_for_fixed_edge(rows, a, height, window_h, edge_offset, outer).clamp(0.0, max_scroll)
         } else {
             let top = if decouple { if state.mode == 1 { state.fixed - length } else { state.fixed } } else { state.center - length * 0.5 }
                 .clamp(bar.min.y, (bar.max.y - length).max(bar.min.y));
@@ -556,11 +574,12 @@ fn resize_track_edge(
     let mut last_snap_q = state.last_snap_q;
     if snapping && let Some(a) = anchor {
         let free_scroll = scroll_for(height, free_len, offset);
-        let q = if outer { (window_h + free_scroll + if audio_outer_edge { 2.0 } else { 1.0 }) / height } else { (free_scroll - 1.0) / height };
+        let edge = if outer { window_h + free_scroll + if audio_outer_edge { 2.0 } else { 1.0 } } else { free_scroll - 1.0 };
+        let q = rows.position(edge, height);
         if q.is_finite() {
             let q_delta = last_snap_q.map_or(0.0, |previous| q - previous);
             if let Some((snapped, detent)) =
-                snap_edge_height(q, min_height, max_height, a, window_h, offset, outer, video_outer_edge, audio_outer_edge, slots, q_delta, snap_detent)
+                snap_edge_height(q, min_height, max_height, a, window_h, offset, outer, video_outer_edge, audio_outer_edge, rows, q_delta, snap_detent)
             {
                 // Keep the content boundary on its exact detent even if its ideal thumb is a
                 // fraction longer than the currently captured rail room. The active thumb is
@@ -582,16 +601,18 @@ fn resize_track_edge(
     // The video pane's final one-third detent moves its hidden divider down one point. Apply the
     // same subpixel offset to the scroll anchor as to the height solution so the visible boundary
     // lands exactly on the detent after the slider is released.
-    let final_edge_offset = if video_outer_edge && outer && snap_detent.is_some_and(|detent| (detent - slots).abs() <= 0.01) { offset - 1.0 } else { offset };
+    let final_edge_offset =
+        if video_outer_edge && outer && snap_detent.is_some_and(|detent| (detent - rows.end().max(1.0)).abs() <= 0.01) { offset - 1.0 } else { offset };
     let scroll = scroll_for(height, length, final_edge_offset);
+    let scroll = if !outer && snap_detent.is_some_and(|detent| detent <= 0.0) && height <= min_height { scroll.min(1.0) } else { scroll };
     Some((height, scroll, free_len, snap_detent, last_snap_q))
 }
 
 /// The track sliders' settings popup content. Opened by right-clicking a slider and by the
 /// Timeline menu's "Track Slider Settings" row. The popup only becomes scrollable when the window
-/// is too small to show it whole.
-pub(super) fn track_slider_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
-    settings_menu(app, ui, "timeline-track-slider", track_slider_settings_rows);
+/// is too small to show it whole, at most `tallest` high.
+pub(super) fn track_slider_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, tallest: f32) {
+    settings_menu(app, ui, "timeline-track-slider", track_slider_settings_rows, tallest);
 }
 
 pub(super) fn zoom_settings_row(
@@ -677,6 +698,7 @@ fn track_slider_settings_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         ],
     );
     controls_arrow(ui, arow, content_w, r.max.x, controls_right, t.text_dim);
+    ui.separator();
     // Smooth Animations eases the double-click moves (which land on the OTHER slider);
     // Alternate Slider Position moves the sliders to the left edge of the Timeline.
     let smooth = app.session.state.timeline_ui.track_slider_smooth;
@@ -775,23 +797,40 @@ pub(in crate::panels::timeline) fn track_slider_settings_popup(app: &mut Filmcra
         return;
     };
     let screen = ui.ctx().content_rect();
-    let popup_h = 420.0f32;
-    let pos = if screen.height() < popup_h {
-        pos2(pos.x, (screen.bottom() - screen.height().min(popup_h)).max(screen.top()))
-    } else if pos.y + popup_h > screen.bottom() {
-        pos2(pos.x, (screen.bottom() - popup_h).max(screen.top()))
-    } else {
-        pos
-    };
+    let area_id = egui::Id::unique("tl-track-slider-settings");
+    // the visible frame sits on the mouse's corner: its size and its offset inside the area are remembered from the last drawing
+    let measure_key = super::popup_measure_key(area_id);
+    let (frame_size, frame_offset) =
+        ui.ctx().data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(measure_key)).unwrap_or((egui::vec2(229.0, 420.0), egui::Vec2::ZERO));
+    // a menu never drawn before has no measure yet: its first drawing is unseen, so it never shows in a wrong place
+    let unmeasured = ui.ctx().data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(measure_key)).is_none();
+    // it always opens above the mouse, never below it: with less room up there than it needs, it scrolls
+    let margin = super::popup_frame(&ui.ctx().global_style()).total_margin().sum().y;
+    let room = (pos.y - screen.top() - margin).max(60.0);
+    let above = (pos.y - frame_size.y.min(room + margin)).max(screen.top());
+    let corner = pos2(super::popup_corner(pos, frame_size, screen).x, above);
     let panel =
-        egui::Area::new(egui::Id::unique("tl-track-slider-settings")).order(egui::Order::Foreground).fixed_pos(pos).fade_in(false).interactable(true).show(
+        egui::Area::new(area_id).order(egui::Order::Foreground).fixed_pos(corner - frame_offset).constrain(false).fade_in(false).interactable(true).show(
             ui.ctx(),
             |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    track_slider_settings(app, ui);
-                });
+                if unmeasured {
+                    ui.set_invisible();
+                }
+                super::popup_frame(ui.style())
+                    .show(ui, |ui| {
+                        track_slider_settings(app, ui, room);
+                    })
+                    .response
+                    .rect
             },
         );
+    let measured = (panel.inner.size(), panel.inner.min - panel.response.rect.min);
+    if ui.ctx().data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(measure_key)) != Some(measured) {
+        ui.ctx().data_mut(|d| d.insert_temp(measure_key, measured));
+        // the first drawing of a new size was placed with the old one
+        ui.ctx().request_repaint();
+    }
+    app.auto.add("timeline.trackSlider.settings.frame", panel.inner, "Track Slider Settings");
     if !controls_capturing(ui) && ui.input(|i| i.pointer.any_pressed())
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
         && !panel.response.rect.contains(p)
@@ -839,10 +878,10 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
     bar: Rect,
     value: &mut f32,
     window_h: f32,
-    // how many track slots the content has (the rows plus the empty slot for a new track): the
-    // thumb and the zoom maths need it, and it cannot be recovered from `max` (which is 0
+    // the content's rows (the tracks plus the empty third for a new one): the thumb, the zoom
+    // maths and the snapping need them, and they cannot be recovered from `max` (which is 0
     // whenever everything fits)
-    slots: f32,
+    rows: Rows<'_>,
     track_h: &mut f32,
     invert: bool,
     smooth: bool,
@@ -865,8 +904,8 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
     // the thumb is the track-height meter, unbounded: 22 pt tracks fill the bar (full zoom out)
     // and 220 pt leave the MIN_THUMB_W minimum. (A cap here once kept the scroll a travel to use,
     // but it also made full zoom-out unreachable and the drag fought the cap and vibrated.)
-    let min_height = track_min_height(window_h, slots);
-    let live_max = (slots.max(1.0) * *track_h - window_h).max(0.0);
+    let min_height = track_min_height(window_h, rows.slots());
+    let live_max = rows.max_scroll(*track_h, window_h);
     let min_thumb = MIN_THUMB_W.min(bar.height()).max((bar.width() + 4.0).min(bar.height()));
     let resize_key = egui::Id::unique(("tl-vs-resize", id));
     let mut resize = ui.data(|d| d.get_temp::<TrackResizeState>(resize_key)).filter(|s| {
@@ -931,9 +970,9 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
         // Either audio handle can anchor A4's clipped divider 1.5 points inside or outside the
         // pane, so both audio directions need the wider row-boundary capture tolerance.
         let view_anchor = (decouple && matches!(mode, 1 | 2))
-            .then(|| capture_fixed_view_anchor(*value, window_h, *track_h, outer, if !invert { 2.0 } else { 1.25 }))
+            .then(|| capture_fixed_view_anchor(rows, *value, window_h, *track_h, outer, if !invert { 2.0 } else { 1.25 }))
             .flatten();
-        let last_snap_q = view_anchor.map(|(_, _, edge)| if edge { (window_h + *value + 1.0) / *track_h } else { (*value - 1.0) / *track_h });
+        let last_snap_q = view_anchor.map(|(_, _, edge)| rows.position(if edge { window_h + *value + 1.0 } else { *value - 1.0 }, *track_h));
         resize = Some(TrackResizeState { mode, fixed, center: thumb.center().y, free_len: h, grab_offset, view_anchor, snap_detent: None, last_snap_q });
         if let Some(state) = resize {
             ui.data_mut(|d| d.insert_temp(resize_key, state));
@@ -992,15 +1031,13 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
         p.circle_filled(pos2(cx, cy2), RING_OUT, t.icon_active);
         p.circle_filled(pos2(cx, cy2), RING_OUT - ring_w, t.panel_bg);
     }
-    // an end circle keeps the normal arrow (the window runtime answered the old pointing-hand request with it): the
-    // slider asks for it so the Timeline widget's own bar under it cannot show its cursor. (The caller ORs the
-    // answer into the zoom bar's flag, which wins over the tracks' grab cursors later in the
-    // frame). It stays a pointer for the WHOLE edge drag -- the slider can run away from the
-    // cursor and the middle is never affected
+    // an end circle shows the pointing hand, like the zoom bar's: the slider asks for it at the slider priority so the
+    // Timeline widget's own bar under it cannot show its cursor. (The caller ORs the answer into the zoom
+    // bar's flag, which wins over the tracks' grab cursors later in the frame). It stays a pointer for the WHOLE
+    // edge drag -- the slider can run away from the cursor and the middle is never affected
     let point = on_circle || (resp.dragged() && matches!(mode, 1 | 2));
     if point {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        craft_ui::runtime::cursor::request(ui.ctx(), craft_behavior::Cursor::System(craft_behavior::CursorIcon::Default), craft_behavior::CursorPriority::Drag);
+        super::slider_cursor(ui.ctx(), CursorIcon::PointingHand);
     }
     if resp.dragged() && !controls_capturing(ui) {
         tl.track_slider_dragging = true;
@@ -1050,9 +1087,22 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
         // count or the scroll range can skew
         let dy = (moved * if shift_on { rate * SHIFT_THUMB_RATE } else { 1.0 }) as f32;
         if matches!(mode, 1 | 2) {
+            // The outer circle taken to the end of its rail always lands on the last position. The steps of a fast
+            // drag, or a thumb with no room left to grow, can leave it just short.
+            let pointer_y = ui.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos())).map(|p| p.y);
+            let at_rail_end = pointer_y.is_some_and(|p| if invert { p <= bar.min.y + wi / 2.0 } else { p >= bar.max.y - wi / 2.0 });
+            let end_stop = resize
+                .and_then(|state| state.view_anchor)
+                .filter(|(_, _, outer)| *outer && !shift_on && at_rail_end)
+                .and_then(|(anchor, offset, _)| outer_end_stop(rows, anchor, offset, window_h, invert, min_height))
+                .map(|(height, scroll)| {
+                    let free_len = track_thumb(height, bar.height(), min_height).clamp(min_thumb, bar.height());
+                    let q = rows.position(window_h + scroll + if invert { 1.0 } else { 2.0 }, height);
+                    (height, scroll, free_len, snap.then(|| rows.end().max(1.0)), Some(q))
+                });
             if let Some(state) = resize
                 && let Some((new_height, new_scroll, free_len, snap_detent, last_snap_q)) =
-                    resize_track_edge(state, dy, shift_on, snap, invert, decouple, *value, slots, window_h, min_height, bar, min_thumb)
+                    end_stop.or_else(|| resize_track_edge(state, dy, shift_on, snap, invert, decouple, *value, rows, window_h, min_height, bar, min_thumb))
             {
                 *track_h = new_height;
                 *value = new_scroll;
@@ -1064,7 +1114,7 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
                 // the thumb's rail-space opposite edge in real time.
                 let mut fixed = state.fixed;
                 if decouple {
-                    let max_scroll = (slots.max(1.0) * new_height - window_h).max(0.0);
+                    let max_scroll = rows.max_scroll(new_height, window_h);
                     let position =
                         if max_scroll > 0.5 { (if invert { 1.0 - new_scroll / max_scroll } else { new_scroll / max_scroll }).clamp(0.0, 1.0) } else { 0.5 };
                     let thumb_len = track_thumb(new_height, bar.height(), min_height).clamp(min_thumb, bar.height());
@@ -1076,7 +1126,7 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
                 ui.ctx().request_repaint();
             }
         } else {
-            let live_max = (slots.max(1.0) * *track_h - window_h).max(0.0);
+            let live_max = rows.max_scroll(*track_h, window_h);
             if live_max > 0.5 {
                 if shift_on {
                     let delta = (moved * rate * SHIFT_CONTENT_RATE) as f32;
@@ -1108,7 +1158,7 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
                     let new_top = (center_y - new_len * 0.5).clamp(bar.min.y, (bar.max.y - new_len).max(bar.min.y));
                     let new_travel = (bar.height() - new_len).max(0.0);
                     let position = if new_travel > 0.001 { ((new_top - bar.min.y) / new_travel).clamp(0.0, 1.0) } else { 0.5 };
-                    let new_max = (slots.max(1.0) * new_height - window_h).max(0.0);
+                    let new_max = rows.max_scroll(new_height, window_h);
                     *value = (if invert { 1.0 - position } else { position }) * new_max;
                     *track_h = new_height;
                     tl.track_anim = None;
@@ -1145,17 +1195,13 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
         let f = ((q.y - bar.min.y - h / 2.0) / travel.max(1.0)).clamp(0.0, 1.0);
         *value = if invert { (1.0 - f) * live_max } else { f * live_max };
     }
-    // right-click: the settings popup, always to the LEFT of the sliders (their alternate
-    // position comes later), at the pointer's height
+    // right-click: the settings popup, on the pointer
     let secondary_click = !controls_capturing(ui)
         && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p| bar.contains(p)));
     if (secondary_click && (bindings[3].is_empty() || bindings[3] == "Right Click")) || matches_gesture(&bindings[3], "Right Click", mouse.as_deref()) {
-        let y = ui.input(|i| i.pointer.interact_pos()).map(|p| p.y).unwrap_or(bar.center().y);
-        // to the LEFT of the sliders (their alternate position is the left edge of the Timeline,
-        // where that would run off the screen -- then it opens to their right instead)
-        let popup_width = 229.0;
-        let x = if bar.min.x - popup_width < ui.ctx().content_rect().left() { bar.max.x + 4.0 } else { bar.min.x - popup_width };
-        tl.track_slider_settings_pos = Some(pos2(x, y));
+        // the menu opens on the pointer, like the Timeline slider's
+        let at = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| bar.center());
+        tl.track_slider_settings_pos = Some(at);
         track_slider_state_reset(ui.ctx());
         // the two settings menus are mutually exclusive: this one takes the zoom bar's with it
         tl.zoombar_settings_pos = None;
@@ -1167,9 +1213,12 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
 #[cfg(test)]
 mod track_detent_tests {
     use super::{
-        TrackResizeState, capture_fixed_view_anchor, fixed_edge_anchor, height_for_fixed_edge_detent, resize_track_edge, resize_tracks_from_timeline,
+        Rows, TrackResizeState, capture_fixed_view_anchor, fixed_edge_anchor, height_for_fixed_edge_detent, resize_track_edge, resize_tracks_from_timeline,
         scroll_for_fixed_edge, snap_edge_height, track_height_wheel_factor, track_min_height, track_thumb,
     };
+
+    /// Nine tracks of the shared height: every row the same, none capped.
+    const NINE: Rows<'static> = Rows { scales: &[1.0; 9], least: 0.0, most: f32::INFINITY, lead: false };
 
     #[test]
     fn shift_scroll_track_zoom_respects_inverted_controls() {
@@ -1181,15 +1230,15 @@ mod track_detent_tests {
 
     #[test]
     fn detached_anchor_keeps_midrow_coordinates_exact_and_snapped_lines_pixel_pinned() {
-        let midrow = capture_fixed_view_anchor(6.333 * 100.0, 300.0, 100.0, true, 1.25).expect("finite mid-row anchor");
+        let midrow = capture_fixed_view_anchor(NINE, 6.333 * 100.0, 300.0, 100.0, true, 1.25).expect("finite mid-row anchor");
         assert!((midrow.0 - 6.333).abs() < 1e-5);
         assert_eq!(midrow.1, 0.0, "a mid-row edge must not quantize to its nearest divider");
 
-        let divider = capture_fixed_view_anchor(101.0, 300.0, 100.0, true, 1.25).expect("finite divider anchor");
+        let divider = capture_fixed_view_anchor(NINE, 101.0, 300.0, 100.0, true, 1.25).expect("finite divider anchor");
         assert_eq!(divider.0, 1.0);
         assert_eq!(divider.1, -1.0, "an already snapped white line retains its exact rendered inset");
 
-        let cleared_audio_divider = capture_fixed_view_anchor(398.5, 300.0, 100.0, true, 2.0).expect("finite cleared audio divider anchor");
+        let cleared_audio_divider = capture_fixed_view_anchor(NINE, 398.5, 300.0, 100.0, true, 2.0).expect("finite cleared audio divider anchor");
         assert_eq!(cleared_audio_divider.0, 4.0, "the physical A4 boundary remains the fixed edge after the final audio snap");
         assert_eq!(cleared_audio_divider.1, 1.5, "the clipped audio divider's physical offset remains exact");
     }
@@ -1199,16 +1248,16 @@ mod track_detent_tests {
         let (window, slots, anchor, offset) = (214.0, 9.0 + 1.0 / 3.0, 1.0, 0.5);
         let min_height = 22.0;
         let max_height = 220.0;
-        let before_midpoint = snap_edge_height(4.54, min_height, max_height, anchor, window, offset, true, false, false, slots, 0.54, Some(4.0))
+        let before_midpoint = snap_edge_height(4.54, min_height, max_height, anchor, window, offset, true, false, false, NINE, 0.54, Some(4.0))
             .expect("the current whole-track detent stays latched through jitter");
         assert_eq!(before_midpoint.1, 4.0);
-        let beyond_midpoint = snap_edge_height(4.56, min_height, max_height, anchor, window, offset, true, false, false, slots, 0.56, Some(4.0))
+        let beyond_midpoint = snap_edge_height(4.56, min_height, max_height, anchor, window, offset, true, false, false, NINE, 0.56, Some(4.0))
             .expect("the next detent becomes available after the midpoint");
         assert_eq!(beyond_midpoint.1, 5.0);
-        let endpoint = snap_edge_height(9.18, min_height, max_height, anchor, window, offset, true, false, false, slots, 0.18, Some(9.0))
+        let endpoint = snap_edge_height(9.18, min_height, max_height, anchor, window, offset, true, false, false, NINE, 0.18, Some(9.0))
             .expect("the fractional reveal edge is reachable from the last whole row");
         assert_eq!(endpoint.1, slots);
-        let stationary = snap_edge_height(9.18, min_height, max_height, anchor, window, offset, true, false, false, slots, 0.0, Some(slots))
+        let stationary = snap_edge_height(9.18, min_height, max_height, anchor, window, offset, true, false, false, NINE, 0.0, Some(slots))
             .expect("the fractional detent remains latched on a stationary frame");
         assert_eq!(stationary.1, slots);
     }
@@ -1232,10 +1281,10 @@ mod track_detent_tests {
             snap_detent: None,
             last_snap_q: Some(1.0),
         };
-        let first = resize_track_edge(state, target_len - state.free_len + 1.0, false, true, false, true, 0.0, slots, window, min_height, bar, 34.0)
+        let first = resize_track_edge(state, target_len - state.free_len + 1.0, false, true, false, true, 0.0, NINE, window, min_height, bar, 34.0)
             .expect("the outer fractional detent is reachable");
         let steady_state = TrackResizeState { free_len: first.2, snap_detent: first.3, last_snap_q: first.4, ..state };
-        let second = resize_track_edge(steady_state, 0.0, false, true, false, true, first.1, slots, window, min_height, bar, 34.0)
+        let second = resize_track_edge(steady_state, 0.0, false, true, false, true, first.1, NINE, window, min_height, bar, 34.0)
             .expect("the captured resize remains valid without new motion");
 
         assert!((first.0 - target_height).abs() < 0.01, "the first frame reaches the cleared one-third reveal detent: {} vs {target_height}", first.0);
@@ -1248,17 +1297,17 @@ mod track_detent_tests {
         let (window, slots, anchor, offset) = (214.0, 9.0 + 1.0 / 3.0, 1.0, -0.5);
         let min_height = track_min_height(window, slots);
         let last_whole = 9.0;
-        let ordinary = snap_edge_height(9.18, min_height, 220.0, anchor, window, offset, true, false, false, slots, 0.18, Some(last_whole))
+        let ordinary = snap_edge_height(9.18, min_height, 220.0, anchor, window, offset, true, false, false, NINE, 0.18, Some(last_whole))
             .expect("the ordinary endpoint is reachable");
-        let video = snap_edge_height(9.18, min_height, 220.0, anchor, window, offset, true, true, false, slots, 0.18, Some(last_whole))
+        let video = snap_edge_height(9.18, min_height, 220.0, anchor, window, offset, true, true, false, NINE, 0.18, Some(last_whole))
             .expect("the video endpoint is reachable");
-        let audio = snap_edge_height(last_whole, min_height, 220.0, anchor, window, offset, true, false, true, slots, 0.0, Some(last_whole))
+        let audio = snap_edge_height(last_whole, min_height, 220.0, anchor, window, offset, true, false, true, NINE, 0.0, Some(last_whole))
             .expect("the audio outer edge retains its current whole-track detent");
-        let ordinary_scroll = scroll_for_fixed_edge(anchor, ordinary.0, window, offset, true);
+        let ordinary_scroll = scroll_for_fixed_edge(NINE, anchor, ordinary.0, window, offset, true);
         let ordinary_clearance = slots * ordinary.0 - (ordinary_scroll + window);
-        let video_scroll = scroll_for_fixed_edge(anchor, video.0, window, offset, true);
+        let video_scroll = scroll_for_fixed_edge(NINE, anchor, video.0, window, offset, true);
         let video_clearance = slots * video.0 - (video_scroll + window);
-        let audio_scroll = scroll_for_fixed_edge(anchor, audio.0, window, offset, true);
+        let audio_scroll = scroll_for_fixed_edge(NINE, anchor, audio.0, window, offset, true);
         let audio_clearance = last_whole * audio.0 - (audio_scroll + window);
 
         assert!(video.0 > ordinary.0, "only the video endpoint receives the extra outside clearance");
@@ -1278,8 +1327,8 @@ mod track_detent_tests {
         for (mode, invert, offset) in [(1, true, -0.5), (2, false, 0.5)] {
             for anchor in [1.5, 2.5, 5.5] {
                 let start_height =
-                    height_for_fixed_edge_detent(anchor, window, offset, true, last_whole).expect("the final whole-track detent has a finite height");
-                let start_scroll = scroll_for_fixed_edge(anchor, start_height, window, offset, true);
+                    height_for_fixed_edge_detent(NINE, anchor, window, offset, true, last_whole).expect("the final whole-track detent has a finite height");
+                let start_scroll = scroll_for_fixed_edge(NINE, anchor, start_height, window, offset, true);
                 let start_len = track_thumb(start_height, bar_h, min_height);
                 let max_scroll = (slots * start_height - window).max(0.0);
                 let position = if invert { 1.0 - start_scroll / max_scroll } else { start_scroll / max_scroll };
@@ -1301,7 +1350,7 @@ mod track_detent_tests {
                 for _ in 0..80 {
                     let dy = if mode == 1 { -0.1 } else { 0.1 };
                     let (height, scroll, free_len, snap_detent, last_snap_q) =
-                        resize_track_edge(state, dy, false, true, invert, true, value, slots, window, min_height, bar, min_thumb)
+                        resize_track_edge(state, dy, false, true, invert, true, value, NINE, window, min_height, bar, min_thumb)
                             .expect("the anchored drag remains within range");
                     let detent = snap_detent.expect("the visible boundary remains snapped");
                     let visible_outer = (window + scroll + 1.0) / height;
@@ -1337,7 +1386,7 @@ mod track_detent_tests {
         let mut scroll = old_scroll;
         for new_height in [140.0, 100.0, 160.0] {
             let anchor = fixed_edge_anchor(scroll, window, height, true, offset);
-            let new_scroll = scroll_for_fixed_edge(anchor, new_height, window, offset, true);
+            let new_scroll = scroll_for_fixed_edge(NINE, anchor, new_height, window, offset, true);
             let after = fixed_edge_anchor(new_scroll, window, new_height, true, offset);
             assert!((after - anchor).abs() < 1e-6, "repeatedly snapping the audio outer edge must leave its inner edge fixed");
             scroll = new_scroll;
@@ -1347,7 +1396,7 @@ mod track_detent_tests {
         // The video slider follows the same outer-edge mapping, with its existing opposite
         // half-point inset. Keep that working mapping unchanged.
         let video_anchor = fixed_edge_anchor(old_scroll, window, old_height, true, -offset);
-        let video_scroll = scroll_for_fixed_edge(video_anchor, old_height + 20.0, window, -offset, true);
+        let video_scroll = scroll_for_fixed_edge(NINE, video_anchor, old_height + 20.0, window, -offset, true);
         assert!((fixed_edge_anchor(video_scroll, window, old_height + 20.0, true, -offset) - video_anchor).abs() < 1e-6);
     }
 
@@ -1359,19 +1408,19 @@ mod track_detent_tests {
         // Inner edge moves first: the opposite (outer) viewport edge stays fixed.
         let outer_anchor = fixed_edge_anchor(scroll, window, height, false, offset);
         height = 130.0;
-        scroll = scroll_for_fixed_edge(outer_anchor, height, window, offset, false);
+        scroll = scroll_for_fixed_edge(NINE, outer_anchor, height, window, offset, false);
         assert!((fixed_edge_anchor(scroll, window, height, false, offset) - outer_anchor).abs() < 1e-6);
 
         // Outer edge moves next: the inner viewport edge stays fixed.
         let inner_anchor = fixed_edge_anchor(scroll, window, height, true, offset);
         height = 140.0;
-        scroll = scroll_for_fixed_edge(inner_anchor, height, window, offset, true);
+        scroll = scroll_for_fixed_edge(NINE, inner_anchor, height, window, offset, true);
         assert!((fixed_edge_anchor(scroll, window, height, true, offset) - inner_anchor).abs() < 1e-6);
 
         // Moving the inner edge again must still preserve the latest outer anchor.
         let outer_anchor = fixed_edge_anchor(scroll, window, height, false, offset);
         height = 150.0;
-        scroll = scroll_for_fixed_edge(outer_anchor, height, window, offset, false);
+        scroll = scroll_for_fixed_edge(NINE, outer_anchor, height, window, offset, false);
         assert!((fixed_edge_anchor(scroll, window, height, false, offset) - outer_anchor).abs() < 1e-6);
         assert!(height.is_finite() && scroll.is_finite() && scroll >= 0.0);
     }
@@ -1390,9 +1439,11 @@ mod track_detent_tests {
 
 #[cfg(test)]
 mod edge_cursor_tests {
-    use super::vertical_scrollbar;
+    use super::{Rows, vertical_scrollbar};
     use crate::panels::timeline::TlState;
     use egui::{CursorIcon, Event, PointerButton, RawInput, Rect, pos2, vec2};
+
+    const EIGHT: Rows<'static> = Rows { scales: &[1.0; 8], least: 0.0, most: f32::INFINITY, lead: false };
 
     #[test]
     fn dragging_each_video_and_audio_track_slider_end_keeps_the_pointing_hand_cursor() {
@@ -1407,8 +1458,24 @@ mod edge_cursor_tests {
 
             let mut thumb = Rect::NOTHING;
             let mut output = ctx.run_ui(RawInput { screen_rect: screen, ..Default::default() }, |ui| {
-                let (_, rendered_thumb, _) =
-                    vertical_scrollbar(ui, &mut tl, bar, &mut value, 300.0, 8.0, &mut track_h, false, false, false, false, 1.0, false, &bindings, &tokens, id);
+                let (_, rendered_thumb, _) = vertical_scrollbar(
+                    ui,
+                    &mut tl,
+                    bar,
+                    &mut value,
+                    300.0,
+                    EIGHT,
+                    &mut track_h,
+                    false,
+                    false,
+                    false,
+                    false,
+                    1.0,
+                    false,
+                    &bindings,
+                    &tokens,
+                    id,
+                );
                 thumb = rendered_thumb;
             });
             output.textures_delta.clear();
@@ -1425,7 +1492,24 @@ mod edge_cursor_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    vertical_scrollbar(ui, &mut tl, bar, &mut value, 300.0, 8.0, &mut track_h, false, false, false, false, 1.0, false, &bindings, &tokens, id);
+                    vertical_scrollbar(
+                        ui,
+                        &mut tl,
+                        bar,
+                        &mut value,
+                        300.0,
+                        EIGHT,
+                        &mut track_h,
+                        false,
+                        false,
+                        false,
+                        false,
+                        1.0,
+                        false,
+                        &bindings,
+                        &tokens,
+                        id,
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -1439,7 +1523,7 @@ mod edge_cursor_tests {
                             bar,
                             &mut value,
                             300.0,
-                            8.0,
+                            EIGHT,
                             &mut track_h,
                             false,
                             false,

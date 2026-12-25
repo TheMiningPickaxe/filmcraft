@@ -25,6 +25,7 @@ pub mod import_mode;
 pub mod info;
 pub(crate) mod info_dialogs;
 pub mod interchange_export;
+pub(crate) mod kept_settings;
 pub mod keyboard;
 pub(crate) mod labels;
 pub mod lumetri;
@@ -69,6 +70,7 @@ pub mod timeline;
 pub mod timeline_automation;
 pub mod timeline_volume;
 pub mod tools;
+pub(crate) mod tracker;
 pub(crate) mod track_dialogs;
 pub mod transform_handles;
 pub mod transition_controls;
@@ -170,6 +172,12 @@ pub fn left_text(d: std::time::Duration) -> String {
 }
 
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: egui::Rect) {
+    let started = web_time::Instant::now();
+    show_panel(app, ui, p, rect);
+    app.frame_timing.panel(p, started.elapsed());
+}
+
+fn show_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: egui::Rect) {
     match p {
         PanelKind::Program if slip_monitor::active(app) => slip_monitor::show(app, ui, rect),
         PanelKind::Program if !app.session.state.edit_points.is_empty() => trim_monitor::show(app, ui, rect),

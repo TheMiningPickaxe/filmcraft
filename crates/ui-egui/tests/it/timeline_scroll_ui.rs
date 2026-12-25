@@ -85,3 +85,30 @@ fn repeated_home_and_end_keys_reveal_a_playhead_already_at_the_endpoint() {
         assert_eq!(d.view().0, manual_scroll);
     }
 }
+
+/// Zoom Out from the menu shrinks the zoom on its first invocation when the view starts above the
+/// whole-extent floor, and repeated invocations stop at that floor. The Timeline holds key focus, as it
+/// does once the user has clicked it: the menu's zoom commands go to the Timeline that has it.
+#[test]
+fn menu_zoom_out_reduces_zoom_from_above_the_floor_and_stops_at_it() {
+    let mut d = Driver::demo();
+    let tracks = d.rect("timeline.tracks");
+    d.ok("ui.click", json!({"x": tracks[0] + 300.0, "y": tracks[1] + 40.0}));
+    d.ok("ui.set", json!({"timeline": {"pps": 400.0, "scroll": 0.0}}));
+    d.frames(6);
+    let start = d.view().1;
+    assert!((start - 400.0).abs() < 1.0, "the view starts at 400, got {start}");
+    d.menu("view.zoomOut");
+    d.frames(30);
+    let first = d.view().1;
+    assert!(first < start * 0.95, "the first Zoom Out reduced the zoom: {start} -> {first}");
+    for _ in 0..40 {
+        d.menu("view.zoomOut");
+        d.frames(10);
+    }
+    let floor = d.view().1;
+    assert!(floor < first, "repeated Zoom Out kept reducing the zoom: {first} -> {floor}");
+    d.menu("view.zoomOut");
+    d.frames(30);
+    assert!((d.view().1 - floor).abs() <= floor * 0.01, "the floor holds: {floor} -> {}", d.view().1);
+}

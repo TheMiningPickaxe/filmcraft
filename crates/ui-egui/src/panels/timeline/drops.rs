@@ -278,7 +278,8 @@ pub(crate) fn files_rule(app: &FilmcraftApp) -> impl Fn(&DropHover<'_, OsFiles>)
 
 /// Runs a released drop: places items, sources and OS files, applies templates and effects.
 pub(crate) fn apply(app: &mut FilmcraftApp, ctx: &egui::Context, drop: &TimelineDrop<Arc<dyn Any + Send + Sync>>) {
-    let spot = Spot::of_drop(drop);
+    let mut spot = Spot::of_drop(drop);
+    spot.at = super::edits::on_frame(app, spot.at);
     if let Some(payload) = drop.payload.downcast_ref::<DragPayload>() {
         match payload {
             DragPayload::Item(items) => place_items(app, ctx, &spot, items, None),

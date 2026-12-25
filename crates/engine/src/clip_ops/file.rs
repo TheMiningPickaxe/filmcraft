@@ -42,6 +42,9 @@ fn new_sequence_from_clip(s: &mut Session, p: &Value) -> Result<Value> {
         {
             q.settings.audio_master = AudioChannels::Stereo;
         }
+        if let (Some(start), Some(q)) = (st.timeline_ui.start_default, pr.sequence_mut(id)) {
+            q.start_timecode = q.settings.frame_rate.frame_at(Tick(start));
+        }
         st.active_sequence = Some(id);
         if !st.open_sequences.contains(&id) {
             st.open_sequences.push(id);

@@ -177,7 +177,7 @@ fn single_ids(ctx: &egui::Context, p: &Value) -> Value {
 
 /// The screen rect of the one node the window's access tree (of the last presented frame) reports
 /// with automation key `key`.
-fn keyed_rect(ctx: &egui::Context, key: &str) -> Result<egui::Rect, String> {
+pub(crate) fn keyed_rect(ctx: &egui::Context, key: &str) -> Result<egui::Rect, String> {
     let tree = WindowHost::of(ctx).access_tree_view(ViewportId::ROOT).ok_or_else(|| craft::automation::access::NO_TREE.to_owned())?;
     rect_in(&tree, key)
 }
@@ -631,6 +631,9 @@ fn set_timeline(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
     if let Some(v) = tl.get("showWaveforms").and_then(Value::as_bool) {
         app.ui.timeline.show_waveforms = v;
     }
+    if let Some(v) = tl.get("rectifiedWaveforms").and_then(Value::as_bool) {
+        app.ui.timeline.rectified_waveforms = v;
+    }
     // Show Video Thumbnails: "off" or a mode. The names are the control protocol's; the saved
     // names are the framework enum's own, and its `Off` is `show_thumbnails` here.
     if let Some(m) = tl.get("thumbnails").and_then(Value::as_str) {
@@ -667,6 +670,8 @@ struct TimelineSettingsPatch {
     max_zoom_level: Option<f64>,
     #[serde(rename = "zoomBarHidden")]
     zoom_bar_hidden: Option<bool>,
+    #[serde(rename = "timeUnits")]
+    time_units: Option<filmcraft_project::TimeUnits>,
 }
 
 /// Read and check the `timelineSettings` part of a `ui.set` payload before any state changes.
@@ -693,6 +698,9 @@ fn set_timeline_settings(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value)
         app.session.state.timeline_ui.max_zoom_seconds = seconds;
         app.session.state.timeline_ui.max_zoom_last_custom = seconds;
         app.session.state.timeline_ui.max_zoom_custom = true;
+    }
+    if let Some(units) = patch.time_units {
+        app.session.state.timeline_ui.time_units = units;
     }
     let hidden_changed = patch.zoom_bar_hidden.is_some_and(|hidden| hidden != before.zoom_bar_hidden);
     if let Some(hidden) = patch.zoom_bar_hidden {
@@ -968,6 +976,7 @@ pub fn inspect(app: &FilmcraftApp, ctx: &egui::Context) -> Value {
             "smoothAnimations": app.session.state.timeline_ui.smooth_animations,
             "maxZoomLevel": app.session.state.timeline_ui.max_zoom_seconds,
             "zoomBarHidden": app.session.state.timeline_ui.zoom_bar_hidden,
+            "timeUnits": app.session.state.timeline_ui.time_units,
             "show_position_indicator": app.session.state.timeline_ui.show_position_indicator,
         },
         "sourcePlayback": {"playing": app.source_playback.clock.playing, "audioClock": app.source_playback.clock.audio_clock, "playhead": app.session.state.source_playhead.0},
@@ -1180,7 +1189,7 @@ mod timeline_settings_tests {
         let snapshot = inspect(&app, &egui::Context::default());
         assert_eq!(
             snapshot["timelineSettings"],
-            json!({"smoothAnimations": true, "maxZoomLevel": 0.8, "zoomBarHidden": true, "show_position_indicator": true}),
+            json!({"smoothAnimations": true, "maxZoomLevel": 0.8, "zoomBarHidden": true, "timeUnits": "frames", "show_position_indicator": true}),
             "inspection reports the project settings that automation changed"
         );
         assert_ne!(app.session.view_epoch, app.session.saved_view_epoch, "a changed project setting is marked unsaved");

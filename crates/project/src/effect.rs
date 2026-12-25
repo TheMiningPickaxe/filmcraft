@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::keyframe::{Param, ParamValue};
 
 mod audio;
+mod tracker;
 use crate::mask::Mask;
 pub use audio::{GEQ10_LABELS, GEQ20_LABELS, GEQ30_LABELS, PREMIERE_AUDIO_EFFECTS};
+pub use tracker::{TRACKER, TRACKER_ON, TRACKER_POINTS, is_passthrough};
 
 mod vfx;
 pub use vfx::{EASINGS, ECHO_OPERATORS, FRAME_LAYOUTS, LIGHT_IDS, SIMPLE_BLEND, TRACK_CHOICES, auto_point, ultra_key_setting};
@@ -869,6 +871,7 @@ fn build_effects() -> Vec<EffectDef> {
         },
     ];
     v.extend(audio::defs());
+    v.push(tracker::def());
     v.extend(vfx::defs());
     vfx::extend_core(&mut v);
     v.extend(crate::vtransition::video_transition_defs());

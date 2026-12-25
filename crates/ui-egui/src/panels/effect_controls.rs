@@ -10,6 +10,7 @@ use filmcraft_time::Tick;
 use serde_json::json;
 
 use crate::FilmcraftApp;
+use crate::panels::timeline::{BarHost, TimerHost, position_indicator_on, set_timer_hidden, small_readout, timer_hidden, timer_minimized, timer_settings};
 use crate::state::KeyframeRef;
 
 pub(crate) mod graphs;
@@ -189,7 +190,7 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
 
     let clip_ids: Vec<_> = clips.iter().map(|(clip, _, _)| *clip).collect();
     keys::prune(app, &clip_ids);
-    let Some((clip, it, _)) = clips.first() else {
+    let Some((_, it, _)) = clips.first() else {
         if let Some(id) = crate::panels::transition_controls::selected(app) {
             crate::panels::transition_controls::effect_controls(app, ui, id);
         } else {
@@ -202,23 +203,60 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
         return;
     };
     let format = TimeFormat::timecode(seq.settings.frame_rate.sane()).drop_frame(seq.settings.drop_frame);
-    let track = seq.find_item(*clip).map(|(id, _)| id.0).unwrap_or_default();
-    let start = it.start;
-    let end = start + Tick(it.duration.0.max(1));
-    let range = TimeRange::from_bounds(start, end);
+    let tracks: Vec<_> = clips.iter().map(|(clip, _, _)| seq.find_item(*clip).map(|(id, _)| id.0).unwrap_or_default()).collect();
+    // the range is the full extent of the selected clips
+    let clip_end = |item: &TrackItem| item.start + Tick(item.duration.0.max(1));
+    let start = clips.iter().map(|(_, item, _)| item.start).min().unwrap_or(it.start);
+    let clip_stop = clips.iter().map(|(_, item, _)| clip_end(item)).max().unwrap_or_else(|| clip_end(it));
+    let clip_range = TimeRange::from_bounds(start, clip_stop);
     let list = list_width(if app.ui.effect_controls_split > 0.0 { app.ui.effect_controls_split } else { rect.width() * 0.58 }, rect.width());
     let playhead = app.session.playhead();
+    let frame_seconds = seq.settings.frame_rate.sane().frame_duration().seconds();
+    // the timer counts what the Timeline counts time in
+    let timer_format = app.time_format(seq);
+    let timer_time = app.session.precise_playhead() + app.start_offset();
+    let readout = craft::timeline::format_time(timer_time, &timer_format);
+    // Overflow: the panel and its slider also show the time past the clip's ends, as long as the setting says
+    let (range, end) = overflow_range(app, clips, start, clip_stop);
+    let dark = app.ui.dark;
     let seq_name = seq_name(app);
-    let info = [craft::timeline::model::ClipInfo {
-        id: craft::timeline::model::ClipId(clip.0),
-        track: craft::timeline::model::TrackId(track),
-        range,
-        name: &it.name,
-        label: None,
-        enabled: it.enabled,
-        source: None,
-        ..Default::default()
-    }];
+    // the slider takes a strip of its own across the whole panel: at the bottom, or at the top
+    let bar_on_top = crate::panels::timeline::bar_on_top(app, BarHost::Effects);
+    // the strip gives the indicator's room back to the panel while the indicator is off
+    let strip_h = if position_indicator_on(app, BarHost::Effects) { BAR_STRIP_H } else { BAR_STRIP_H - INDICATOR_ROOM };
+    let bar_h = strip_h.min(rect.height() * 0.5);
+    // the readout's footer has room of its own at its foot, so the panel reaches a little way into the strip
+    let reach = if timer_hidden(app, TimerHost::Effects) { 0.0 } else { FOOTER_REACH.min(bar_h) };
+    let (panel_rect, strip) = if bar_on_top {
+        (
+            Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + bar_h), egui::pos2(rect.max.x, rect.max.y + reach)),
+            Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + bar_h)),
+        )
+    } else {
+        (
+            Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - bar_h + reach)),
+            Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - bar_h), rect.max),
+        )
+    };
+    let zoom = app.ui.effect_controls_zoom.filter(|[a, b]| a.is_finite() && b.is_finite() && a < b).map(|[a, b]| [a.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
+    let timer_hidden = timer_hidden(app, TimerHost::Effects);
+    let timer_small = timer_minimized(app, TimerHost::Effects);
+    let timer_rect = std::cell::Cell::new(None::<Rect>);
+    let lane_width = std::cell::Cell::new(0.0_f32);
+    let info: Vec<_> = clips
+        .iter()
+        .zip(&tracks)
+        .map(|((clip, item, _), track)| craft::timeline::model::ClipInfo {
+            id: craft::timeline::model::ClipId(clip.0),
+            track: craft::timeline::model::TrackId(*track),
+            range: TimeRange::from_bounds(item.start, clip_end(item)),
+            name: &item.name,
+            label: None,
+            enabled: item.enabled,
+            source: None,
+            ..Default::default()
+        })
+        .collect();
     let mut builds = Vec::new();
     for (clip, item, _) in clips {
         let mut build = rows::RowsBuild::default();
@@ -248,139 +286,461 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
         .find(|(_, item, kind)| *kind == TrackKind::Video && item.graphic.as_deref().is_some_and(|graphic| graphic.has_responsive_time()))
         .map(|(clip, _, kind)| heading_key(*clip, *kind));
     let mut drag = app.ui.key_drag;
-    Panel::new(tl!("Effect Controls"))
-        .collection_body()
-        .footer(|ui, _| {
+    let panel = Panel::new(tl!("Effect Controls")).collection_body();
+    // a hidden timer takes its footer with it, and the panel's body fills the room
+    let panel = if timer_hidden {
+        panel
+    } else {
+        panel.footer(|ui, _| {
             // read-only: it reports no edit to apply; plain accent text at the start edge, as production's footer
             Stack::new().fill_width().show(ui, |ui, _| {
-                let _ = TimecodeField::new(tl!("Playhead"), Bind::given(playhead), format).look(FieldLook::Inline).large().read_only(true).show(ui);
+                if timer_small {
+                    timer_rect.set(Some(small_readout(ui, dark, readout.clone())));
+                    return;
+                }
+                let field = TimecodeField::new(tl!("Playhead"), Bind::given(timer_time), timer_format).look(FieldLook::Inline).large();
+                let out = field.read_only(true).show(ui);
+                timer_rect.set(Some(out.edit.response.rect));
             });
         })
-        .show_at(ui, rect, |ui, _| {
-            let view = TimeView::fit(range, (ui.available_width() - list).max(1.0), 0.0);
-            // the playhead's line crosses the ruler and the clip bar, as it runs on down the lanes
-            let overlay = Overlay::default();
-            let strip = TimelineView::new(tl!("Effect Controls"), Bind::given(view), format, end)
-                .strip()
-                .follow(FollowMode::None, false, playhead)
-                .header_extent(list)
-                .overlay(&overlay);
-            strip.show(ui, |ui, _| {
-                let rtl = ui.layout().prefer_right_to_left();
-                let top = TopStrip::new(list).show(ui, |ui, _| {
-                    Stack::new().fill_width().show(ui, |ui, _| {
-                        let entries = [
-                            Entry::new(false, tlf!("Source · {name}", name = it.name).to_string()).enabled(false),
-                            Entry::new(true, format!("{seq_name} · {}", it.name)),
-                        ];
-                        // one line across the list column, the two halves cut, as production's pair of pills
-                        Segmented::new(tl!("Source and sequence"), Bind::given(true), &entries).sizing(Sizing::FillWidth).show(ui);
-                    });
-                    Stack::new().fill_width().show(ui, |ui, _| {
-                        // production's lane header: a short ruler and a thin clip bar over the lanes
-                        let mut ruler =
-                            TimelineRuler::new(tl!("Time ruler"), Bind::given(playhead)).look(RulerLook::Lane).automation_key("effectControls.ruler");
-                        if ui.input(|i| i.modifiers.shift) {
-                            ruler = ruler.snap(&key_targets);
-                        }
-                        let ruler = ruler.show(ui);
-                        for event in &ruler.playhead.events {
-                            if let Some(time) = event.value() {
-                                app.stop_for_scrub();
-                                app.session.set_playhead(*time);
-                            }
-                        }
-                        ClipLane::new(&info).tool(None).fill(ClipFill::Neutral).size(ControlSize::Sm).show(ui);
-                    });
+    };
+    panel.show_at(ui, panel_rect, |ui, _| {
+        let lanes_w = (ui.available_width() - list).max(1.0);
+        lane_width.set(lanes_w);
+        let mut view = TimeView::fit(range, lanes_w, 0.0);
+        if let Some([a, b]) = zoom {
+            let span = range.duration.seconds().max(0.01);
+            let pps = (f64::from(lanes_w) / ((b - a) * span)).clamp(TimeView::MIN_ZOOM, TimeView::MAX_ZOOM);
+            view = TimeView::new(range.start + Tick::from_seconds_f64(a * span), pps);
+        }
+        // the playhead's line crosses the ruler and the clip bar, as it runs on down the lanes
+        let overlay = Overlay::default();
+        let strip = TimelineView::new(tl!("Effect Controls"), Bind::given(view), format, end)
+            .strip()
+            .follow(FollowMode::None, false, playhead)
+            .header_extent(list)
+            .overlay(&overlay);
+        strip.show(ui, |ui, _| {
+            let rtl = ui.layout().prefer_right_to_left();
+            let top = TopStrip::new(list).show(ui, |ui, _| {
+                Stack::new().fill_width().show(ui, |ui, _| {
+                    let entries = [
+                        Entry::new(false, tlf!("Source · {name}", name = it.name).to_string()).enabled(false),
+                        Entry::new(true, format!("{seq_name} · {}", it.name)),
+                    ];
+                    // one line across the list column, the two halves cut, as production's pair of pills
+                    Segmented::new(tl!("Source and sequence"), Bind::given(true), &entries).sizing(Sizing::FillWidth).show(ui);
                 });
-                // the lanes' side of the strip: the headers stand along the start edge
-                let mut lanes = top.output.rect;
-                if rtl {
-                    lanes.max.x -= list;
-                } else {
-                    lanes.min.x += list;
-                }
-                overlay.panes(lanes, lanes.left());
+                Stack::new().fill_width().show(ui, |ui, _| {
+                    // production's lane header: a short ruler and a thin clip bar over the lanes
+                    let mut ruler = TimelineRuler::new(tl!("Time ruler"), Bind::given(playhead)).look(RulerLook::Lane).automation_key("effectControls.ruler");
+                    if ui.input(|i| i.modifiers.shift) {
+                        ruler = ruler.snap(&key_targets);
+                    }
+                    let ruler = ruler.show(ui);
+                    for event in &ruler.playhead.events {
+                        if let Some(time) = event.value() {
+                            app.stop_for_scrub();
+                            app.session.set_playhead(*time);
+                        }
+                    }
+                    ClipLane::new(&info).tool(None).fill(ClipFill::Neutral).size(ControlSize::Sm).show(ui);
+                });
             });
-            let output = PropertyRows::new(tl!("Effect properties"), &infos, &selection, Bind::bound(&mut drag), Bind::given(view), format, end)
-                .playhead(playhead)
-                .list_width(list)
-                .divider_key("effectControls.divider")
-                .show(ui, |ui, key, cell| {
-                    if video_hint_row.as_ref() == Some(&key) && matches!(cell, Cell::Content) {
-                        let hint = tl!("Responsive Design – Time remaps the graphic's layer keyframes; clip effects like Opacity and Motion keep media time");
-                        IconButton::new(IconId::new("info")).label(hint).tooltip(hint).automation_key("effectControls.graphicTimeHint").show(ui);
-                        return;
-                    }
-                    for ((clip, item, _), build) in clips.iter().zip(&builds) {
-                        let Some(index) = build.infos.iter().position(|row| row.key == key) else { continue };
-                        let Some(content) = build.content.get(index) else { continue };
-                        match content {
-                            rows::RowContent::CustomSetup { effect } if matches!(cell, Cell::Content) => {
-                                if let Some(e) = item.effects.get(*effect) {
-                                    rows::custom_setup_row(app, ui, *clip, *effect, &e.effect);
-                                }
-                            }
-                            rows::RowContent::MaskTools { .. } | rows::RowContent::MaskInverted { .. } if matches!(cell, Cell::Content) => {
-                                crate::panels::masks::mask_cell(app, ui, *clip, content);
-                            }
-                            rows::RowContent::MaskGroup { .. } if matches!(cell, Cell::Trailing) => {
-                                crate::panels::masks::mask_cell(app, ui, *clip, content);
-                            }
-                            rows::RowContent::Param { effect, mask, param } | rows::RowContent::Detail { effect, mask, param, .. } => {
-                                let Some(e) = item.effects.get(*effect) else { continue };
-                                let pd = if mask.is_some() {
-                                    filmcraft_project::mask::mask_param_defs().iter().find(|p| p.id == *param)
-                                } else {
-                                    e.def().and_then(|d| d.param(param))
-                                };
-                                let Some(pd) = pd else { continue };
-                                let p = match mask {
-                                    Some(m) => e.masks.get(*m).and_then(|m| m.param(param)),
-                                    None => e.params.get(*param),
-                                };
-                                if let (rows::RowContent::Param { .. }, Cell::Value, Some(p)) = (content, cell, p) {
-                                    let value = p.value_at(effect_time_now(item, playhead));
-                                    values::show(app, ui, &values::ParamTarget::Effect { clip: *clip, idx: *effect, mask: *mask }, pd, &value);
-                                } else if let rows::RowContent::Detail { speed, .. } = content {
-                                    let at = ParamAt { clip: *clip, it: item, idx: *effect, e, mask: *mask, pd };
-                                    graphs::show(app, ui, cell, at, *speed);
-                                }
-                            }
-                            _ => {}
-                        }
-                        break;
-                    }
-                });
-            if let Some(width) = output.list_width.as_ref().and_then(|event| event.value()) {
-                app.ui.effect_controls_split = list_width(*width, rect.width());
+            // the lanes' side of the strip: the headers stand along the start edge
+            let mut lanes = top.output.rect;
+            if rtl {
+                lanes.max.x -= list;
+            } else {
+                lanes.min.x += list;
             }
-            for ((clip, item, _), build) in clips.iter().zip(&builds) {
-                rows::handle_events(app, ui, *clip, item, &output, build);
-            }
-            // Alt held for the drag: Premiere copies the keys instead of moving them. The
-            // framework previews the drop as a move; the commit keeps the originals and the
-            // copies become the selection. The Copy cursor names the drop while it runs.
-            let copy = ui.input(|i| i.modifiers.alt);
-            if copy && output.keys.delta.is_some() && !app.ui.keyframe_selection.is_empty() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
-            }
-            keys::apply(app, &output.keys, &refs, copy);
-            if let Some((id, opener)) = output.context_opener.as_ref()
-                && let Some(reference) = refs.iter().find(|r| keys::key_id(r) == *id)
-                && let Some((_, item, _)) = clips.iter().find(|(clip, _, _)| clip.0 == reference.clip)
-                && let Some(effect) = item.effects.get(reference.effect)
-            {
-                let param = match reference.mask {
-                    Some(m) => effect.masks.get(m).and_then(|m| m.param(&reference.param)),
-                    None => effect.params.get(&reference.param),
-                };
-                if let Some(key) = param.and_then(|p| p.keyframes.iter().find(|k| k.time == reference.time)) {
-                    keys::key_menu(app, ui, opener, reference, key.interp);
-                }
-            }
+            overlay.panes(lanes, lanes.left());
         });
+        let output = PropertyRows::new(tl!("Effect properties"), &infos, &selection, Bind::bound(&mut drag), Bind::given(view), format, end)
+            .playhead(playhead)
+            .list_width(list)
+            .divider_key("effectControls.divider")
+            .show(ui, |ui, key, cell| {
+                if video_hint_row.as_ref() == Some(&key) && matches!(cell, Cell::Content) {
+                    let hint = tl!("Responsive Design – Time remaps the graphic's layer keyframes; clip effects like Opacity and Motion keep media time");
+                    IconButton::new(IconId::new("info")).label(hint).tooltip(hint).automation_key("effectControls.graphicTimeHint").show(ui);
+                    return;
+                }
+                for ((clip, item, _), build) in clips.iter().zip(&builds) {
+                    let Some(index) = build.infos.iter().position(|row| row.key == key) else { continue };
+                    let Some(content) = build.content.get(index) else { continue };
+                    match content {
+                        rows::RowContent::CustomSetup { effect } if matches!(cell, Cell::Content) => {
+                            if let Some(e) = item.effects.get(*effect) {
+                                rows::custom_setup_row(app, ui, *clip, *effect, &e.effect);
+                            }
+                        }
+                        rows::RowContent::Tracker { effect, row } if matches!(cell, Cell::Content) => {
+                            crate::panels::tracker::cell(app, ui, *clip, *effect, *row);
+                        }
+                        rows::RowContent::MaskTools { .. } | rows::RowContent::MaskInverted { .. } if matches!(cell, Cell::Content) => {
+                            crate::panels::masks::mask_cell(app, ui, *clip, content);
+                        }
+                        rows::RowContent::MaskGroup { .. } if matches!(cell, Cell::Trailing) => {
+                            crate::panels::masks::mask_cell(app, ui, *clip, content);
+                        }
+                        rows::RowContent::Param { effect, mask, param } | rows::RowContent::Detail { effect, mask, param, .. } => {
+                            let Some(e) = item.effects.get(*effect) else { continue };
+                            let pd = if mask.is_some() {
+                                filmcraft_project::mask::mask_param_defs().iter().find(|p| p.id == *param)
+                            } else {
+                                e.def().and_then(|d| d.param(param))
+                            };
+                            let Some(pd) = pd else { continue };
+                            let p = match mask {
+                                Some(m) => e.masks.get(*m).and_then(|m| m.param(param)),
+                                None => e.params.get(*param),
+                            };
+                            if let (rows::RowContent::Param { .. }, Cell::Value, Some(p)) = (content, cell, p) {
+                                let value = p.value_at(effect_time_now(item, playhead));
+                                values::show(app, ui, &values::ParamTarget::Effect { clip: *clip, idx: *effect, mask: *mask }, pd, &value);
+                            } else if let rows::RowContent::Detail { speed, .. } = content {
+                                let at = ParamAt { clip: *clip, it: item, idx: *effect, e, mask: *mask, pd };
+                                graphs::show(app, ui, cell, at, *speed);
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            });
+        if let Some(width) = output.list_width.as_ref().and_then(|event| event.value()) {
+            app.ui.effect_controls_split = list_width(*width, rect.width());
+        }
+        let side = side_slider_strip(ui, output.items.response.rect);
+        let on_side = side_menu_wanted(ui, &output.items.response, side);
+        let mut row_menu = false;
+        for ((clip, item, _), build) in clips.iter().zip(&builds) {
+            row_menu |= rows::handle_events(app, ui, *clip, item, &output, build, !on_side);
+        }
+        if on_side {
+            side_slider_menu(app, ui, &output.items.response);
+        } else if !row_menu {
+            panel_menu(app, ui, &output.items.response);
+        }
+        if app.session.state.timeline_ui.effects_bar.overflow {
+            paint_lane_overflow(ui, output.items.response.rect, list, &view, clip_range);
+        }
+        cover_side_slider(app, ui, side);
+        // Alt held for the drag: Premiere copies the keys instead of moving them. The
+        // framework previews the drop as a move; the commit keeps the originals and the
+        // copies become the selection. The Copy cursor names the drop while it runs.
+        let copy = ui.input(|i| i.modifiers.alt);
+        if copy && output.keys.delta.is_some() && !app.ui.keyframe_selection.is_empty() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        }
+        keys::apply(app, &output.keys, &refs, copy);
+        if let Some((id, opener)) = output.context_opener.as_ref()
+            && let Some(reference) = refs.iter().find(|r| keys::key_id(r) == *id)
+            && let Some((_, item, _)) = clips.iter().find(|(clip, _, _)| clip.0 == reference.clip)
+            && let Some(effect) = item.effects.get(reference.effect)
+        {
+            let param = match reference.mask {
+                Some(m) => effect.masks.get(m).and_then(|m| m.param(&reference.param)),
+                None => effect.params.get(&reference.param),
+            };
+            if let Some(key) = param.and_then(|p| p.keyframes.iter().find(|k| k.time == reference.time)) {
+                keys::key_menu(app, ui, opener, reference, key.interp);
+            }
+        }
+    });
     app.ui.key_drag = drag;
+    if let Some(timer) = timer_rect.get().filter(|_| !timer_hidden) {
+        timer_settings(app, ui, TimerHost::Effects, timer, timer_small);
+    }
+    let keys: Vec<f64> = builds.iter().flat_map(|b| &b.lanes).flat_map(|l| l.marks.iter()).map(|mark| (mark.time - range.start).seconds()).collect();
+    zoom_bar(app, ui, strip, lane_width.get(), range, clip_range, frame_seconds, &keys);
+}
+
+/// The height of the slider's strip: the slider, and the room above it (below it, with Alternate Slider Position) for the
+/// position indicator.
+const BAR_STRIP_H: f32 = 20.0;
+
+/// What the strip loses while the position indicator is off.
+const INDICATOR_ROOM: f32 = 2.0;
+
+/// How far the panel reaches into the strip when its footer shows: the footer's own padding already gives the room.
+const FOOTER_REACH: f32 = 9.0;
+
+/// The id salt of a menu row, following the place it is drawn at (a menu draws its rows once to measure them and once to
+/// show them, at different places).
+fn placed_salt(ui: &egui::Ui, tag: &'static str) -> (&'static str, i32, i32) {
+    let at = ui.cursor().min;
+    (tag, at.x.round() as i32, at.y.round() as i32)
+}
+
+/// The first rows of every Effect Controls menu: the way back for what was hidden (the slider along the side, the timer),
+/// each only while it is hidden, as the Timeline's menus offer theirs. Whether any were shown.
+pub(crate) fn menu_top_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui) -> bool {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+    let mut any = false;
+    if app.session.state.timeline_ui.effects_side_slider_hidden {
+        let row = MenuItem::new(tl!("Unhide Slider")).id_salt(placed_salt(ui, "effects-unhide-slider")).show(ui);
+        app.auto.add("effectControls.unhideSlider", row.response.rect, "Unhide Slider");
+        if row.ran {
+            app.session.state.timeline_ui.effects_side_slider_hidden = false;
+            app.session.project_view_changed();
+            ui.close();
+        }
+        any = true;
+    }
+    if timer_hidden(app, TimerHost::Effects) {
+        let row = MenuItem::new(tl!("Unhide Timer")).id_salt(placed_salt(ui, "effects-unhide-timer")).show(ui);
+        app.auto.add("effectControls.unhideTimer", row.response.rect, "Unhide Timer");
+        if row.ran {
+            let ctx = ui.ctx().clone();
+            set_timer_hidden(app, &ctx, TimerHost::Effects, false);
+            ui.close();
+        }
+        any = true;
+    }
+    any
+}
+
+/// The last row of every Effect Controls menu: Select All Keyframes (what Edit ▸ Select All does while the panel is focused).
+pub(crate) fn menu_bottom_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+    let row = MenuItem::new(tl!("Select All Keyframes")).id_salt(placed_salt(ui, "effects-select-all-keys")).show(ui);
+    app.auto.add("effectControls.menu.selectAllKeyframes", row.response.rect, "Select All Keyframes");
+    if row.ran {
+        app.ui.focused = crate::dock::PanelKind::EffectControls;
+        select_all_keyframes(app);
+        ui.close();
+    }
+}
+
+/// The menu a right click on Effect Controls opens where no row has a menu of its own: the Timeline's menu look, with the
+/// rows every Effect Controls menu has.
+fn panel_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, response: &egui::Response) {
+    use craft::ui::contract::ShowContainer as _;
+    use craft::ui::menu::Menu;
+    Menu::context(tl!("Effect Controls"), response).show(ui, |ui, _| {
+        if menu_top_rows(app, ui) {
+            ui.separator();
+        }
+        menu_bottom_rows(app, ui);
+    });
+}
+
+/// The width of the strip along the rows' end edge the side slider (the scroll bar) lies in.
+const SIDE_SLIDER_WIDTH: f32 = 14.0;
+
+/// The strip along the rows' end edge that the side slider lies in.
+fn side_slider_strip(ui: &egui::Ui, rows: Rect) -> Rect {
+    if ui.layout().prefer_right_to_left() {
+        Rect::from_min_max(rows.min, egui::pos2(rows.min.x + SIDE_SLIDER_WIDTH, rows.max.y))
+    } else {
+        Rect::from_min_max(egui::pos2(rows.max.x - SIDE_SLIDER_WIDTH, rows.min.y), rows.max)
+    }
+}
+
+/// Whether the menu of the side slider is the one this right click (or the menu still open from it) belongs to: decided
+/// where the click landed, and kept while the menu stays open.
+fn side_menu_wanted(ui: &egui::Ui, rows: &egui::Response, side: Rect) -> bool {
+    let key = ui.scope_id().with("effect-controls-side-menu");
+    if rows.secondary_clicked() {
+        let at = ui.input(|i| i.pointer.interact_pos()).or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        let on_side = at.is_some_and(|at| side.contains(at));
+        ui.ctx().data_mut(|d| d.insert_temp(key, on_side));
+        return on_side;
+    }
+    ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false)
+}
+
+/// The menu of the side slider: Remove Slider, with the same look as the Timeline slider's menu.
+fn side_slider_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, response: &egui::Response) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    let mut remove = false;
+    Menu::context(tl!("Effect Controls Side Slider"), response).show(ui, |ui, _| {
+        let row = MenuItem::new(tl!("Remove Slider")).id_salt(placed_salt(ui, "effects-remove-slider")).show(ui);
+        app.auto.add("effectControls.sideSlider.remove", row.response.rect, "Remove Slider");
+        remove = row.ran;
+        if remove {
+            ui.close();
+        }
+    });
+    if remove {
+        app.session.state.timeline_ui.effects_side_slider_hidden = true;
+        app.session.project_view_changed();
+    }
+}
+
+/// A removed side slider: the strip it lay in is painted over with the lanes' surface and takes the pointer, so the bar
+/// below neither shows nor answers.
+fn cover_side_slider(app: &FilmcraftApp, ui: &mut egui::Ui, side: Rect) {
+    if !app.session.state.timeline_ui.effects_side_slider_hidden {
+        return;
+    }
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let sx = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let fill = sx.color(sx.tokens.color.surface.lane).egui();
+    ui.painter().rect_filled(side, 0.0, fill);
+    ui.interact(side, ui.scope_id().with("effect-controls-side-cover"), egui::Sense::click_and_drag());
+}
+
+/// How far Overflow reaches past a clip's ends: the clip's own length, or with Historical Length the longest the clip has
+/// been (the longest of the selected clips'), remembered with the project's view settings.
+fn overflow_length(app: &mut FilmcraftApp, clips: &[(ClipId, TrackItem, TrackKind)]) -> Tick {
+    let historical = app.session.state.timeline_ui.effects_bar.historical_length;
+    let mut longest = Tick::ZERO;
+    let mut grew = false;
+    for (clip, item, _) in clips {
+        let now = item.duration.0.max(1);
+        let remembered = app.session.state.timeline_ui.clip_lengths.entry(clip.0).or_insert_with(|| {
+            grew = true;
+            now as f64
+        });
+        if (now as f64) > *remembered {
+            *remembered = now as f64;
+            grew = true;
+        }
+        longest = longest.max(Tick(if historical { *remembered as i64 } else { now }));
+    }
+    if grew {
+        app.session.project_view_changed();
+    }
+    longest
+}
+
+/// The time the panel shows: the selected clips' extent, and with Overflow on the length of overflow before and after it
+/// (before only back to the start of the sequence), and the end it shows to.
+fn overflow_range(app: &mut FilmcraftApp, clips: &[(ClipId, TrackItem, TrackKind)], start: Tick, stop: Tick) -> (craft::timeline::TimeRange, Tick) {
+    use craft::timeline::TimeRange;
+    if !app.session.state.timeline_ui.effects_bar.overflow {
+        return (TimeRange::from_bounds(start, stop), stop);
+    }
+    let by = overflow_length(app, clips);
+    let (from, to) = ((start - by).max(Tick::ZERO), stop + by);
+    (TimeRange::from_bounds(from, to), to)
+}
+
+/// Where the clip lies in the overflow range, as fractions of it.
+fn overflow_fractions(range: craft::timeline::TimeRange, clip: craft::timeline::TimeRange) -> (f64, f64) {
+    let span = range.duration.seconds().max(0.01);
+    let from = (clip.start - range.start).seconds() / span;
+    let to = (clip.end() - range.start).seconds() / span;
+    (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0))
+}
+
+/// The slider's pull toward the clip's ends while Overflow shows: a view edge within a few points of where the clip
+/// ends, and overflow begins, rests there, as a track slider's edge rests on a row boundary. Moving the whole view (its
+/// length the same) lets either of its edges catch.
+fn snap_to_clip_edges(now: &mut crate::panels::timeline::HostView, seen: crate::panels::timeline::HostView, width: f32, span: f64, from: f64, to: f64) {
+    const CATCH_POINTS: f64 = 6.0;
+    if !(now.pps.is_finite() && now.pps > 0.0) {
+        return;
+    }
+    let visible = f64::from(width) / now.pps;
+    let (a, b) = (now.scroll / span, now.scroll / span + visible / span);
+    let catch = CATCH_POINTS / (f64::from(width).max(1.0) / (visible / span).max(1e-9));
+    let moved = (now.scroll - seen.scroll).abs() > 1e-9 * span.max(1.0);
+    let resized = (now.pps - seen.pps).abs() > 1e-6 * seen.pps.abs();
+    if resized {
+        // an edge dragged out: the one that moved catches
+        let a_moved = (a - seen.scroll / span).abs() > 1e-9;
+        let edge = if a_moved { a } else { b };
+        let Some(target) = [from, to].into_iter().find(|t| (edge - t).abs() <= catch) else { return };
+        let (new_a, new_b) = if a_moved { (target, b) } else { (a, target) };
+        if new_b - new_a > 1e-6 {
+            now.pps = f64::from(width) / ((new_b - new_a) * span);
+            now.scroll = new_a * span;
+        }
+    } else if moved {
+        let shift = [(a, from), (a, to), (b, from), (b, to)]
+            .into_iter()
+            .filter(|(edge, target)| (edge - target).abs() <= catch)
+            .min_by(|x, y| (x.0 - x.1).abs().total_cmp(&(y.0 - y.1).abs()));
+        if let Some((edge, target)) = shift {
+            now.scroll = (now.scroll + (target - edge) * span).max(0.0);
+        }
+    }
+}
+
+/// The lanes' time before and after the clip, tinted orange: it is not the clip's.
+fn paint_lane_overflow(ui: &egui::Ui, rows: Rect, list: f32, view: &craft::timeline::TimeView, clip: craft::timeline::TimeRange) {
+    if ui.layout().prefer_right_to_left() {
+        return;
+    }
+    let lanes = Rect::from_min_max(egui::pos2(rows.min.x + list, rows.min.y), rows.max);
+    let orange = egui::Color32::from_rgba_unmultiplied(0xff, 0x8a, 0x1f, 36);
+    let (from, to) = (view.x_of(clip.start, lanes.min.x).clamp(lanes.min.x, lanes.max.x), view.x_of(clip.end(), lanes.min.x).clamp(lanes.min.x, lanes.max.x));
+    ui.painter().rect_filled(Rect::from_min_max(lanes.min, egui::pos2(from, lanes.max.y)), 0.0, orange);
+    ui.painter().rect_filled(Rect::from_min_max(egui::pos2(to, lanes.min.y), lanes.max), 0.0, orange);
+}
+
+/// The part of the slider that is past the clip, in orange.
+fn paint_overflow(ui: &egui::Ui, bar: Rect, from: f64, to: f64) {
+    let orange = egui::Color32::from_rgba_unmultiplied(0xff, 0x8a, 0x1f, 110);
+    let at = |f: f64| bar.min.x + f as f32 * bar.width();
+    if from > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_max(bar.min, egui::pos2(at(from), bar.max.y)), 0.0, orange);
+    }
+    if to < 1.0 {
+        ui.painter().rect_filled(Rect::from_min_max(egui::pos2(at(to), bar.min.y), bar.max), 0.0, orange);
+    }
+}
+
+/// The slider across the bottom of Effect Controls: the Timeline's own (look, drags, settings menu) over the part of the
+/// clip the keyframe lanes show, which it writes back as the panel's zoom.
+fn zoom_bar(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    strip: Rect,
+    width: f32,
+    range: craft::timeline::TimeRange,
+    clip_range: craft::timeline::TimeRange,
+    frame_seconds: f64,
+    keys: &[f64],
+) {
+    use crate::panels::timeline::{BarSpec, HostView, draw_host_bar};
+    let span = range.duration.seconds().max(0.01);
+    if width < 1.0 || !ui.is_rect_visible(strip) {
+        return;
+    }
+    // the slider is 13 points tall; the position indicator stands 1 point off it, 2 points high
+    let inner = (strip.height() - 16.0).max(0.0);
+    let (top, bottom) = if crate::panels::timeline::bar_on_top(app, BarHost::Effects) { (3.0, inner) } else { (inner, 3.0) };
+    let bar = Rect::from_min_max(egui::pos2(strip.min.x + 7.0, strip.min.y + top), egui::pos2(strip.max.x - 7.0, strip.max.y - bottom));
+    let [a, b] = app
+        .ui
+        .effect_controls_zoom
+        .filter(|[a, b]| a.is_finite() && b.is_finite() && a < b)
+        .map(|[a, b]| [a.clamp(0.0, 1.0), b.clamp(0.0, 1.0)])
+        .unwrap_or([0.0, 1.0]);
+    let seen = HostView { pps: f64::from(width) / ((b - a).max(0.000_001) * span), scroll: a * span };
+    let spec = BarSpec {
+        host: BarHost::Effects,
+        bar,
+        view_w: width,
+        seconds: span,
+        frame_seconds,
+        playhead: (app.session.playhead() - range.start).seconds(),
+        view: seen,
+        seq: None,
+        keys,
+    };
+    let mut now = draw_host_bar(app, ui, spec);
+    if app.session.state.timeline_ui.effects_bar.overflow && clip_range != range {
+        let (from, to) = overflow_fractions(range, clip_range);
+        snap_to_clip_edges(&mut now, seen, width, span, from, to);
+        paint_overflow(ui, bar, from, to);
+    }
+    if (now.pps - seen.pps).abs() > 1e-6 * seen.pps.abs() || (now.scroll - seen.scroll).abs() > 1e-9 * span.max(1.0) {
+        let visible = f64::from(width) / now.pps.max(1e-9);
+        let a = (now.scroll / span).clamp(0.0, 1.0);
+        let b = (a + visible / span).min(1.0);
+        // the whole clip in view is the panel's own fit
+        app.ui.effect_controls_zoom = (b - a < 1.0 - 1e-6).then_some([a, b]);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn seq_name(app: &FilmcraftApp) -> String {

@@ -1,4 +1,4 @@
-use super::{BTreeMap, Deserialize, ItemId, Serialize, TICKS_PER_SECOND, Tick};
+use super::{BTreeMap, Deserialize, FrameRate, ItemId, Serialize, TICKS_PER_SECOND, Tick};
 use std::collections::BTreeSet;
 
 /// How a sequence is shown in the Timeline panel: its zoom, scroll position and track heights.
@@ -92,6 +92,27 @@ where
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
+/// What the Timeline counts time in: the playhead moves, reads and is labelled in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeUnits {
+    #[default]
+    Frames,
+    Milliseconds,
+    AudioSamples,
+}
+
+impl TimeUnits {
+    /// The steps the playhead moves in: the sequence's own frames, a thousandth of a second, or one audio sample.
+    pub fn rate(self, frame_rate: FrameRate, sample_rate: u32) -> FrameRate {
+        match self {
+            Self::Frames => frame_rate,
+            Self::Milliseconds => FrameRate::new(1000, 1),
+            Self::AudioSamples => FrameRate::new(sample_rate.max(1).into(), 1),
+        }
+    }
+}
+
 /// Project-scoped Timeline display and interaction settings. These are serialized beside the
 /// project content, not in it. Deserialization tolerates a damaged settings block, and [`Self::checked`]
 /// clamps numbers and normalizes colours before the settings reach the UI.
@@ -197,6 +218,182 @@ pub struct TimelineUiSettings {
     /// empty strings retain each action's built-in gesture.
     #[serde(default)]
     pub timeline_control_bindings: Vec<String>,
+    /// Timer (the readout of where the playhead is, at the top of the Timeline): Minimize shrinks it,
+    /// Hide Timer takes it away until it is unhidden from the Timeline's menu.
+    pub timer_minimized: bool,
+    pub timer_hidden: bool,
+    /// How the ruler shows the sequence's markers: compact (a thin line each, over the ruler's ticks) or classic (a flag
+    /// each, in a row of its own along the ruler's top).
+    pub compact_markers: bool,
+    /// The track header buttons taken off the headers in the Customize window, by key.
+    pub header_hidden: Vec<String>,
+    /// Frames, Milliseconds or Audio Samples (the ruler's menu and the timers' menus).
+    #[serde(default)]
+    pub time_units: TimeUnits,
+    /// Start Time ▸ Set as Default for Future Sequences: where new sequences start counting (ticks), while set.
+    #[serde(default)]
+    pub start_default: Option<i64>,
+    /// Start Time ▸ Set by First Clip: sequences count from the source timecode of their first clip.
+    #[serde(default)]
+    pub start_from_first_clip: bool,
+    /// Start Time ▸ Negatives: a sequence may start before zero.
+    #[serde(default)]
+    pub start_negatives: bool,
+    /// The same two settings for the timer at the bottom of Effect Controls.
+    pub effects_timer_minimized: bool,
+    pub effects_timer_hidden: bool,
+    /// Remove Slider (the menu of the slider along Effect Controls' side): that slider is gone until it is unhidden from
+    /// Effect Controls' right-click menu.
+    pub effects_side_slider_hidden: bool,
+    /// The longest each clip has been as far as Effect Controls' slider has seen it (clip id, seconds): Overflow with
+    /// Historical Length makes the overflow that long.
+    pub clip_lengths: std::collections::BTreeMap<u64, f64>,
+    /// Hide Track on the Timeline's Mix row: the Mix track is gone until it is unhidden from the Timeline's menu.
+    pub mix_track_hidden: bool,
+    /// The wrench menu's Captions Track switch is off: the caption tracks' rows are left out of the Timeline.
+    pub captions_hidden: bool,
+    /// Time added past each sequence's end with the Timeline's length button (sequence id, seconds): the Timeline
+    /// reaches that much farther than its usual ten minutes past the end.
+    pub extra_lengths: std::collections::BTreeMap<u64, f64>,
+    /// Tracks made taller or shorter at the line beside them: each one's height as a factor of the Timeline's track
+    /// height (track id, factor).
+    pub track_scales: std::collections::BTreeMap<u64, f32>,
+    /// The Label square before a sequence tab's name (sequence id): whether it shows, and its colour.
+    pub tab_labels: std::collections::BTreeMap<u64, TabLabel>,
+    /// What the Timeline draws on its clips, for each sequence that differs from the shown one (sequence id, the UI's
+    /// own form of it).
+    pub sequence_displays: std::collections::BTreeMap<u64, serde_json::Value>,
+    /// The viewports' slider and the Effect Controls slider each keep their own copy of the slider settings that are not
+    /// Controls, so changing one slider's settings never changes another's.
+    pub viewport_bar: BarLook,
+    pub effects_bar: BarLook,
+}
+
+/// The slider settings one slider keeps for itself: everything its settings menu sets except the Controls, which all
+/// sliders share. The Timeline's own live in [`TimelineUiSettings`] directly; the viewports' and Effect Controls' sliders
+/// keep a copy each and are swapped in while their slider is drawn ([`TimelineUiSettings::swap_bar_look`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarLook {
+    pub smooth_animations: bool,
+    pub playhead_side_seconds: f64,
+    pub playhead_side_custom: bool,
+    pub playhead_side_last_custom: f64,
+    pub shift_drag_speed: f64,
+    pub shift_drag_custom: bool,
+    pub shift_drag_last_custom: f64,
+    pub playhead_centering: bool,
+    pub alternate_slider_position: bool,
+    pub slider_minimap: bool,
+    pub show_whole_timeline: bool,
+    pub fill_clips: bool,
+    pub position_indicator_color: String,
+    pub prioritise_audio: bool,
+    pub video_indicator_color: String,
+    pub audio_indicator_color: String,
+    pub offline_indicator_color: String,
+    pub show_position_indicator: bool,
+    pub max_zoom_seconds: f64,
+    pub max_zoom_custom: bool,
+    pub max_zoom_last_custom: f64,
+    /// Keyframe Indicators (Effect Controls' slider only, so not one of the fields swapped with the Timeline's): marks on
+    /// the slider where the selected clips have keyframes.
+    pub keyframe_indicators: bool,
+    /// The "#rrggbb" fill of a keyframe indicator by how many keyframes stand on its frame: the first for one, the
+    /// second for two and so on; the last one for any more than there are colours.
+    pub keyframe_colors: Vec<String>,
+    /// Overflow (Effect Controls' slider only): the slider reaches past the ends of the clip, the room outside the clip
+    /// marked orange, with a snap point where the clip ends and the overflow begins.
+    pub overflow: bool,
+    /// Historical Length (Overflow's own setting): the overflow is as long as the longest the clip has been, not as long
+    /// as it is now.
+    pub historical_length: bool,
+}
+
+/// The five keyframe indicator colours a slider starts with: yellow, red, green, blue and magenta, far apart in hue.
+pub const DEFAULT_KEYFRAME_COLORS: [&str; 5] = ["#ffd23f", "#ff4d4d", "#3ddc84", "#3da5ff", "#d65bff"];
+
+/// The most keyframe indicator colours a slider can hold.
+pub const MAX_KEYFRAME_COLORS: usize = 32;
+
+impl Default for BarLook {
+    fn default() -> Self {
+        Self {
+            smooth_animations: false,
+            playhead_side_seconds: 10.0,
+            playhead_side_custom: false,
+            playhead_side_last_custom: 15.0,
+            shift_drag_speed: 1.0,
+            shift_drag_custom: false,
+            shift_drag_last_custom: 1.0,
+            playhead_centering: true,
+            alternate_slider_position: false,
+            slider_minimap: true,
+            show_whole_timeline: true,
+            fill_clips: false,
+            position_indicator_color: "#5895ec".to_string(),
+            prioritise_audio: false,
+            video_indicator_color: "#64b5f6".to_string(),
+            audio_indicator_color: "#2e7d32".to_string(),
+            offline_indicator_color: "#d32f2f".to_string(),
+            show_position_indicator: true,
+            max_zoom_seconds: 0.4,
+            max_zoom_custom: false,
+            max_zoom_last_custom: 0.4,
+            keyframe_indicators: true,
+            keyframe_colors: DEFAULT_KEYFRAME_COLORS.iter().map(|c| (*c).to_string()).collect(),
+            overflow: false,
+            historical_length: true,
+        }
+    }
+}
+
+impl BarLook {
+    /// Swaps these settings with the same ones of `s`.
+    fn exchange(&mut self, s: &mut TimelineUiSettings) {
+        use std::mem::swap;
+        swap(&mut self.smooth_animations, &mut s.smooth_animations);
+        swap(&mut self.playhead_side_seconds, &mut s.playhead_side_seconds);
+        swap(&mut self.playhead_side_custom, &mut s.playhead_side_custom);
+        swap(&mut self.playhead_side_last_custom, &mut s.playhead_side_last_custom);
+        swap(&mut self.shift_drag_speed, &mut s.shift_drag_speed);
+        swap(&mut self.shift_drag_custom, &mut s.shift_drag_custom);
+        swap(&mut self.shift_drag_last_custom, &mut s.shift_drag_last_custom);
+        swap(&mut self.playhead_centering, &mut s.playhead_centering);
+        swap(&mut self.alternate_slider_position, &mut s.alternate_slider_position);
+        swap(&mut self.slider_minimap, &mut s.slider_minimap);
+        swap(&mut self.show_whole_timeline, &mut s.show_whole_timeline);
+        swap(&mut self.fill_clips, &mut s.fill_clips);
+        swap(&mut self.position_indicator_color, &mut s.position_indicator_color);
+        swap(&mut self.prioritise_audio, &mut s.prioritise_audio);
+        swap(&mut self.video_indicator_color, &mut s.video_indicator_color);
+        swap(&mut self.audio_indicator_color, &mut s.audio_indicator_color);
+        swap(&mut self.offline_indicator_color, &mut s.offline_indicator_color);
+        swap(&mut self.show_position_indicator, &mut s.show_position_indicator);
+        swap(&mut self.max_zoom_seconds, &mut s.max_zoom_seconds);
+        swap(&mut self.max_zoom_custom, &mut s.max_zoom_custom);
+        swap(&mut self.max_zoom_last_custom, &mut s.max_zoom_last_custom);
+    }
+
+    /// These settings bounded like the Timeline's own.
+    fn checked(mut self) -> Self {
+        // at least the five a slider starts with and at most `MAX_KEYFRAME_COLORS`, each a real colour
+        self.keyframe_colors.truncate(MAX_KEYFRAME_COLORS);
+        if self.keyframe_colors.len() < DEFAULT_KEYFRAME_COLORS.len() {
+            self.keyframe_colors.resize(DEFAULT_KEYFRAME_COLORS.len(), String::new());
+        }
+        for (n, color) in self.keyframe_colors.iter_mut().enumerate() {
+            let hex = color.strip_prefix('#').unwrap_or(color);
+            if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                *color = DEFAULT_KEYFRAME_COLORS[n % DEFAULT_KEYFRAME_COLORS.len()].to_string();
+            }
+        }
+        let mut scratch = TimelineUiSettings::default();
+        self.exchange(&mut scratch);
+        let mut scratch = scratch.checked_fields();
+        self.exchange(&mut scratch);
+        self
+    }
 }
 
 fn default_playhead_custom() -> f64 {
@@ -257,7 +454,45 @@ impl Default for TimelineUiSettings {
             track_control_alternate_drag_speed: String::new(),
             track_control_settings: String::new(),
             timeline_control_bindings: vec![String::new(); 14],
+            timer_minimized: false,
+            timer_hidden: false,
+            compact_markers: false,
+            header_hidden: Vec::new(),
+            time_units: TimeUnits::Frames,
+            start_default: None,
+            start_from_first_clip: false,
+            start_negatives: false,
+            effects_timer_minimized: false,
+            effects_timer_hidden: false,
+            effects_side_slider_hidden: false,
+            clip_lengths: std::collections::BTreeMap::new(),
+            mix_track_hidden: false,
+            captions_hidden: false,
+            extra_lengths: std::collections::BTreeMap::new(),
+            track_scales: std::collections::BTreeMap::new(),
+            tab_labels: std::collections::BTreeMap::new(),
+            sequence_displays: std::collections::BTreeMap::new(),
+            viewport_bar: BarLook::default(),
+            effects_bar: BarLook { playhead_side_seconds: 3.0, ..BarLook::default() },
         }
+    }
+}
+
+/// A sequence tab's Label: off until it is switched on, and its colour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabLabel {
+    pub shown: bool,
+    pub color: String,
+}
+
+impl TabLabel {
+    pub const DEFAULT_COLOR: &str = "#3f4a05";
+}
+
+impl Default for TabLabel {
+    fn default() -> Self {
+        TabLabel { shown: false, color: Self::DEFAULT_COLOR.to_string() }
     }
 }
 
@@ -272,8 +507,26 @@ impl TimelineUiSettings {
     /// fields accept six-digit `#rrggbb` values; other forms use their defaults. Control bindings are
     /// limited to 14 entries of at most 64 characters.
     pub fn checked(mut self) -> Self {
+        // the other sliders' copies are bounded the same way
+        self.viewport_bar = std::mem::take(&mut self.viewport_bar).checked();
+        self.effects_bar = std::mem::take(&mut self.effects_bar).checked();
+        self.checked_fields()
+    }
+
+    fn checked_fields(mut self) -> Self {
         if !self.track_slider_decouple {
             self.track_slider_snap = false;
+        }
+        self.extra_lengths.retain(|_, seconds| seconds.is_finite() && *seconds > 0.0);
+        for seconds in self.extra_lengths.values_mut() {
+            *seconds = seconds.min(Self::MAX_EXTRA_LENGTH);
+        }
+        self.track_scales.retain(|_, scale| scale.is_finite());
+        for scale in self.track_scales.values_mut() {
+            *scale = scale.clamp(0.05, 40.0);
+        }
+        for label in self.tab_labels.values_mut() {
+            label.color = normalize_project_hex_color(&label.color).unwrap_or_else(|| TabLabel::DEFAULT_COLOR.to_string());
         }
         self.timeline_control_bindings.truncate(14);
         self.timeline_control_bindings.resize(14, String::new());
@@ -303,6 +556,22 @@ impl TimelineUiSettings {
         self.offline_indicator_color = normalize_project_hex_color(&self.offline_indicator_color).unwrap_or_else(|| "#d32f2f".to_string());
         self
     }
+
+    /// Swaps the slider settings of the viewports' slider (`effects` false) or of Effect Controls' slider with the
+    /// Timeline's own fields, so the slider code that reads and writes those fields works on that slider's. Calling it
+    /// again with the same `effects` swaps them back.
+    pub fn swap_bar_look(&mut self, effects: bool) {
+        let mut look = std::mem::take(if effects { &mut self.effects_bar } else { &mut self.viewport_bar });
+        look.exchange(self);
+        if effects {
+            self.effects_bar = look;
+        } else {
+            self.viewport_bar = look;
+        }
+    }
+
+    /// The most seconds that can be added past a sequence's end: a hundred hours.
+    pub const MAX_EXTRA_LENGTH: f64 = 360_000.0;
 
     /// The Maximum Zoom Level in seconds: the smallest number of seconds the view may show,
     /// sanely clamped to 0.05-3 (hostile or unset values give the 0.4 s default).

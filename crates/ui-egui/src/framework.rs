@@ -66,6 +66,11 @@ fn install_runtime(ctx: &Context, spec: InstallSpec) {
 /// Production's dialogs have no close x in their title: Escape and Cancel close them.
 fn dialog_look(ctx: &Context) {
     craft::ui::dialog::set_close_button(ctx, false);
+    // egui's debug-build warning for two widgets with one id paints red text on a white box over the window, for a frame at a
+    // time, wherever two widgets happen to share an id. It is for developers of widgets, never for people using the app.
+    ctx.options_mut(|options| options.warn_on_id_clash = false);
+    // after the runtime's plugin: the wheel hook reads the input the runtime has merged
+    crate::panels::timeline::install_wheel_hook(ctx);
 }
 
 /// The file and clipboard services a window is handed: on the desktop, the web and in harnesses.

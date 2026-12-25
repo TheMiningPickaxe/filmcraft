@@ -208,12 +208,19 @@ pub struct TimelineView {
     #[serde(default = "thumbnail_mode_default")]
     pub thumbnail_mode: craft::timeline::ui::ThumbnailMode,
     pub show_waveforms: bool,
+    /// Show Audio Waveform ▸ Rectified Audio Waveforms: each clip's sound stands on its bottom edge; off, it is drawn about
+    /// the middle with a half for each channel.
+    #[serde(default = "yes")]
+    pub rectified_waveforms: bool,
     /// The wrench menu's Show Video Names / Show Audio Names: the name strip of the clips on video
     /// and audio tracks (on by default; off leaves the clip picture or waveform uncovered).
     #[serde(default = "yes")]
     pub show_video_names: bool,
     #[serde(default = "yes")]
     pub show_audio_names: bool,
+    /// The wrench menu's other switches for what the clips carry.
+    #[serde(default)]
+    pub display: ClipDisplay,
     /// Follow during playback (page scroll).
     pub follow: bool,
     /// Audio tracks showing track keyframes instead of clip keyframes: track id → lane
@@ -293,9 +300,41 @@ fn time_default() -> craft::timeline::TimeView {
     craft::timeline::TimeView::new(filmcraft_time::Tick::ZERO, 40.0)
 }
 
+/// What the Timeline draws on its clips beside their pictures, waveforms and names (the wrench menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipDisplay {
+    /// Each clip is named and coloured as the project item it comes from, not as itself.
+    pub source_names: bool,
+    /// Audio clips keep their name strip on short tracks too.
+    pub small_track_headers: bool,
+    /// The volume and keyframe lines over audio clips and tracks.
+    pub audio_keyframes: bool,
+    /// Mono, Stereo and so on at the end of an audio clip's name strip.
+    pub audio_type_badges: bool,
+    /// The markers of each clip's own media or nested sequence.
+    pub clip_markers: bool,
+    pub fx_badges: bool,
+    pub proxy_badges: bool,
+}
+
+impl Default for ClipDisplay {
+    fn default() -> Self {
+        Self {
+            source_names: false,
+            small_track_headers: true,
+            audio_keyframes: true,
+            audio_type_badges: true,
+            clip_markers: true,
+            fx_badges: true,
+            proxy_badges: true,
+        }
+    }
+}
+
 /// Production's thumbnail default, which is not the framework's.
 fn thumbnail_mode_default() -> craft::timeline::ui::ThumbnailMode {
-    craft::timeline::ui::ThumbnailMode::Head
+    craft::timeline::ui::ThumbnailMode::Continuous
 }
 
 impl Default for TimelineView {
@@ -313,8 +352,10 @@ impl Default for TimelineView {
             show_thumbnails: true,
             thumbnail_mode: thumbnail_mode_default(),
             show_waveforms: true,
+            rectified_waveforms: true,
             show_video_names: true,
             show_audio_names: true,
+            display: ClipDisplay::default(),
             follow: true,
             track_lanes: Default::default(),
             pps: 40.0,
@@ -654,6 +695,9 @@ pub struct UiState {
     /// brings it back there, floating, instead of docked (#1985).
     #[serde(default)]
     pub closed_floating: Vec<(PanelKind, [f32; 4])>,
+    /// The panels of stacked groups that show one section at a time (Panel Group Settings ▸ Solo Panels in Stack).
+    #[serde(default)]
+    pub solo_stacks: Vec<PanelKind>,
     /// Focused panel (blue outline, receives shortcuts).
     pub focused: PanelKind,
     pub timeline: TimelineView,
@@ -675,6 +719,9 @@ pub struct UiState {
     /// share of the panel). Dragging the divider sets it (#643).
     #[serde(default)]
     pub effect_controls_split: f32,
+    /// The part of the clip Effect Controls' slider shows, as fractions of the clip's length (`None` = all of it).
+    #[serde(skip)]
+    pub effect_controls_zoom: Option<[f64; 2]>,
     pub show_menu_bar: bool,
     /// The header bar (Home, Import, Edit, Export, workspaces). An app that embeds FilmCraft can hide it.
     #[serde(default = "shown")]
@@ -906,6 +953,7 @@ impl Default for UiState {
             mode: Mode::Edit,
             workspace: "Editing".into(),
             closed_floating: vec![],
+            solo_stacks: vec![],
             dock: crate::dock::workspace("Editing"),
             focused: PanelKind::Timeline,
             timeline: TimelineView::default(),
@@ -917,6 +965,7 @@ impl Default for UiState {
             collapsed_fx: vec![],
             essential_sound_presets: Default::default(),
             effect_controls_split: 0.0,
+            effect_controls_zoom: None,
             show_menu_bar: true,
             show_header: true,
             show_status_bar: true,

@@ -86,13 +86,19 @@ pub(crate) fn strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, ctx
     });
     let mut marker_output = None;
     let mut ruler_output = None;
+    // the zoom bar is the Timeline's own: over the strip with Alternate Slider Position on, under it otherwise
+    let bar_on_top = crate::panels::timeline::bar_on_top(
+        app,
+        if which == Which::Program { crate::panels::timeline::BarHost::Program } else { crate::panels::timeline::BarHost::Source },
+    );
+    if bar_on_top {
+        zoom_bar(app, ui, which, ctx, width);
+    }
     TimelineView::new(tl!("Time"), Bind::bound(&mut time_view), ctx.format, ctx.end)
         .strip()
-        .bar()
         .fitted(Bind::bound(&mut fitted))
         .fit_origin(ctx.origin)
         .follow(follow, playing, ctx.time)
-        .bar_keys(format!("{prefix}.zoomBar"), format!("{prefix}.zoomBar.track"))
         .show(ui, |ui, _| {
             Stack::new().fill_width().show(ui, |ui, _| {
                 let strip = MarkerStrip::new(tl!("Markers"), &shown).automation_key(prefix);
@@ -110,7 +116,11 @@ pub(crate) fn strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, ctx
                 ruler_output = Some(ruler);
             });
         });
+    remember_fitted_view(ui.ctx(), which, time_view, fitted);
     save_view(app, which, ctx, width, time_view, fitted);
+    if !bar_on_top {
+        zoom_bar(app, ui, which, ctx, width);
+    }
     if let Some(output) = ruler_output {
         // The ruler emits press proposals in its update; each pass sees only its own events.
         if !output.playhead.events.is_empty() {
@@ -163,6 +173,55 @@ pub(crate) fn strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, ctx
         }
     } else {
         monitor::runtime_mut(app, which).marker_menu = None;
+    }
+}
+
+/// The height the zoom bar's strip takes, as the Timeline's does.
+const BAR_STRIP_H: f32 = 17.0;
+/// What the strip grows by for the position indicator under a slider at the top.
+const TOP_INDICATOR_ROOM: f32 = 3.0;
+
+/// The zoom bar of `which`: the Timeline's own bar (its look, its drags, its settings menu) drawn over the strip's view,
+/// which it writes back as the monitor's zoom.
+fn zoom_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, ctx: &StripCtx, width: f32) {
+    use crate::panels::timeline::{BarHost, BarSpec, HostView, draw_host_bar};
+    let host = if which == Which::Program { BarHost::Program } else { BarHost::Source };
+    // at the top the position indicator hangs under the bar: the strip grows to keep it clear of the ruler
+    let under =
+        if crate::panels::timeline::bar_on_top(app, host) && crate::panels::timeline::position_indicator_on(app, host) { TOP_INDICATOR_ROOM } else { 0.0 };
+    let (full, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BAR_STRIP_H + under), egui::Sense::hover());
+    let span = (ctx.end - ctx.origin).seconds();
+    if !(span.is_finite() && span > 0.0) || width < 1.0 {
+        return;
+    }
+    let bar = egui::Rect::from_min_max(egui::pos2(full.min.x + 7.0, full.min.y + 2.0), egui::pos2(full.max.x - 7.0, full.max.y - 2.0 - under));
+    let [a, b] = monitor_view::view(app, which)
+        .time_zoom
+        .filter(|[a, b]| a.is_finite() && b.is_finite() && a < b)
+        .map(|[a, b]| [a.clamp(0.0, 1.0), b.clamp(0.0, 1.0)])
+        .unwrap_or([0.0, 1.0]);
+    let seen = HostView { pps: f64::from(width) / ((b - a).max(0.000_001) * span), scroll: a * span };
+    let project = app.session.project.clone();
+    let seq = (which == Which::Program).then(|| app.session.state.active_sequence.and_then(|id| project.sequence(id))).flatten();
+    let spec = BarSpec {
+        keys: &[],
+        host,
+        bar,
+        view_w: width,
+        seconds: span,
+        frame_seconds: ctx.rate.frame_duration().seconds(),
+        playhead: (ctx.time - ctx.origin).seconds(),
+        view: seen,
+        seq,
+    };
+    let now = draw_host_bar(app, ui, spec);
+    if (now.pps - seen.pps).abs() > 1e-6 * seen.pps.abs() || (now.scroll - seen.scroll).abs() > 1e-9 * span.max(1.0) {
+        let visible = f64::from(width) / now.pps.max(1e-9);
+        let a = (now.scroll / span).clamp(0.0, 1.0);
+        let b = (a + visible / span).min(1.0);
+        // the whole of it in view is the strip's own fit
+        monitor_view::view_mut(app, which).time_zoom = (b - a < 1.0 - 1e-6).then_some([a, b]);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -229,6 +288,12 @@ fn time_view(app: &FilmcraftApp, ui: &egui::Ui, which: Which, ctx: &StripCtx, wi
     if zoom.is_none() {
         // The strip's own fit (`TimelineView::fit_origin`), so the view it is handed is the one it keeps: an empty
         // sequence's zero span would otherwise ask for a zoom the strip corrects, and writes back, every pass.
+        // The view the strip itself arrived at last pass, if it has one: the strip fits in a width of its own (a little
+        // narrower than the room it is handed), and a view that is not exactly its own it corrects and writes back
+        // every pass, which keeps the whole window asking for the next frame.
+        if let Some(own) = ui.ctx().data(|d| d.get_temp::<TimeView>(fitted_view_id(which))) {
+            return (own, true);
+        }
         let tokens = &craft::ui::runtime::env::Env::of(ui).tokens;
         return (TimelineView::origin_fit(tokens, ctx.origin, ctx.end, width), true);
     }
@@ -236,6 +301,21 @@ fn time_view(app: &FilmcraftApp, ui: &egui::Ui, which: Which, ctx: &StripCtx, wi
     let span = (ctx.end - ctx.origin).seconds().max(0.000_001);
     let start = ctx.origin + Tick::from_seconds_f64(a * span);
     (TimeView::new(start, f64::from(width) / ((b - a).max(0.000_001) * span)), false)
+}
+
+/// Where the view a monitor's fitted strip arrived at is kept between passes.
+fn fitted_view_id(which: Which) -> egui::Id {
+    egui::Id::unique(("monitorStripFittedView", monitor_view::prefix(which)))
+}
+
+/// Keeps the view the strip ended the pass with while it is fitted, and forgets it once the strip is zoomed.
+fn remember_fitted_view(ctx: &egui::Context, which: Which, view: TimeView, fitted: bool) {
+    let id = fitted_view_id(which);
+    if fitted {
+        ctx.data_mut(|d| d.insert_temp(id, view));
+    } else {
+        ctx.data_mut(|d| d.remove_temp::<TimeView>(id));
+    }
 }
 
 fn save_view(app: &mut FilmcraftApp, which: Which, ctx: &StripCtx, width: f32, view: TimeView, fitted: bool) {

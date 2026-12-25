@@ -8,9 +8,10 @@ use craft::timeline as ct;
 use craft::timeline::ui::{TransitionEnds, TransitionInfo, TransitionKind};
 use craft::timeline::{ClipEdit, ClipInfo, TimeFormat, TimeRange, TimeView, TrackInfo, TrackKind as CKind};
 use filmcraft_engine::rolls::RollLimits;
-use filmcraft_project::{ClipId, Sequence, Track, TrackId, TrackItem, Transition, marked_end};
+use filmcraft_project::{ClipId, Label, Sequence, Track, TrackId, TrackItem, Transition, marked_end};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
 
+use super::headers::{Part, shows};
 use super::lines::{LineData, clip_line, track_line};
 use super::preview::shift_track;
 use crate::FilmcraftApp;
@@ -18,9 +19,6 @@ use crate::panels::labels;
 use crate::panels::voiceover::{self, TrackActionData};
 
 use crate::panels::labels::marker_color;
-
-/// The track action of an audio track's header that opens its keyframes menu.
-pub(super) const KEYFRAMES: ct::ActionId = ct::ActionId::new("keyframes");
 
 /// The name the header of `track` shows: `V<n>` for a video track, `A<n>` for an audio track,
 /// counted from 1; `None` for a track the sequence has not.
@@ -49,7 +47,6 @@ pub(super) struct Storage {
     selection: Vec<ct::ClipId>,
     markers: Vec<ct::Marker>,
     rows: Vec<Row>,
-    keyframes_label: String,
     clip_lines: HashMap<u64, LineData>,
     track_lines: HashMap<u64, LineData>,
     edit_times: Vec<Tick>,
@@ -88,7 +85,7 @@ impl Storage {
             .collect();
         let named = |tr: &Track, name: &str| (!tr.name.is_empty() && tr.name != name).then(|| tr.name.clone());
         let mut rows = Vec::new();
-        for (i, tr) in seq.caption_tracks.iter().enumerate() {
+        for (i, tr) in seq.caption_tracks.iter().enumerate().filter(|_| !state.timeline_ui.captions_hidden) {
             rows.push(Row {
                 id: ct::TrackId(tr.id.0),
                 kind: CKind::Caption,
@@ -106,9 +103,11 @@ impl Storage {
             rows.push(Row { id: ct::TrackId(tr.id.0), kind: CKind::Audio, detail: named(tr, &name), name, voiceover: voiceover::track_action(app, tr.id) });
         }
         let lanes = &app.ui.timeline.track_lanes;
-        let track_lines: HashMap<u64, LineData> = lanes.keys().filter_map(|k| track_line(app, TrackId(*k)).map(|l| (*k, l))).collect();
+        let track_lines: HashMap<u64, LineData> =
+            lanes.keys().filter(|_| app.ui.timeline.display.audio_keyframes).filter_map(|k| track_line(app, TrackId(*k)).map(|l| (*k, l))).collect();
         let mut clip_lines = HashMap::new();
-        for tr in seq.audio_tracks.iter().filter(|t| !track_lines.contains_key(&t.id.0)) {
+        let keyframed = app.ui.timeline.display.audio_keyframes;
+        for tr in seq.audio_tracks.iter().filter(|t| keyframed && !track_lines.contains_key(&t.id.0)) {
             for it in &tr.items {
                 if let Some(line) = clip_line(app, it.id) {
                     clip_lines.insert(it.id.0, line);
@@ -128,7 +127,6 @@ impl Storage {
             selection,
             markers,
             rows,
-            keyframes_label: tl!("Show Keyframes").to_string(),
             clip_lines,
             track_lines,
             edit_times,
@@ -140,6 +138,9 @@ impl Storage {
     }
 }
 
+/// An audio track lower than this is a small one.
+const SMALL_TRACK_H: f32 = 40.0;
+
 /// The text of the clips whose label is not their name: a multi-camera clip leads with its angle (`[MC2]`) and names
 /// that angle's camera, and a hidden name keeps the angle and the speed of a retimed clip, which nothing else on the
 /// clip shows.
@@ -147,9 +148,14 @@ fn clip_names(app: &FilmcraftApp, seq: &Sequence) -> HashMap<u64, String> {
     let view = &app.ui.timeline;
     let mut out = HashMap::new();
     for tr in seq.video_tracks.iter().chain(&seq.audio_tracks) {
-        let names = if seq.video_tracks.iter().any(|v| v.id == tr.id) { view.show_video_names } else { view.show_audio_names };
+        let video = seq.video_tracks.iter().any(|v| v.id == tr.id);
+        // without the header on small tracks, a short audio track's clips carry no name
+        let scale = app.session.state.timeline_ui.track_scales.get(&tr.id.0).copied().unwrap_or(1.0);
+        let short = !video && !view.display.small_track_headers && view.audio_track_h * scale < SMALL_TRACK_H;
+        let names = if video { view.show_video_names } else { view.show_audio_names && !short };
         for it in &tr.items {
-            let mut label = if names { it.name.clone() } else { String::new() };
+            let source = view.display.source_names.then(|| app.session.project.item(it.item)).flatten();
+            let mut label = if names { source.map_or(&it.name, |item| &item.name).clone() } else { String::new() };
             if let Some(m) = it.multicam.filter(|m| m.enabled) {
                 let camera = app.session.project.sequence(it.item).and_then(|nested| nested.cameras().cameras.get(m.angle as usize).map(|c| c.name.clone()));
                 label = if names { format!("[MC{}] {}", m.angle + 1, camera.unwrap_or(label)) } else { format!("[MC{}]", m.angle + 1) };
@@ -174,6 +180,10 @@ pub(super) struct SequenceModel<'a> {
     view: TimeView,
     v_scroll: f32,
     a_scroll: f32,
+    /// Time the view may reach past the sequence's end on top of the widget's own room.
+    pub(super) extra: Tick,
+    /// The work area the widget is told of: none while the Timeline draws the bar itself.
+    pub(super) work_area: Option<TimeRange>,
     actions: Vec<Vec<ct::TrackAction<'a>>>,
     /// How far the cuts under transitions may roll, read from the sequence once a pass.
     roll_limits: OnceCell<RollLimits<'a>>,
@@ -189,15 +199,24 @@ impl<'a> SequenceModel<'a> {
             .iter()
             .map(|row| {
                 let mut v = Vec::new();
-                if row.kind == CKind::Audio {
+                if row.kind == CKind::Audio && shows(app, Part::Voiceover) {
                     v.extend(row.voiceover.as_ref().map(|d| d.action()));
-                    // Production's keyframe lane switch: a small solid diamond.
-                    v.push(ct::TrackAction::new(KEYFRAMES, "track_keyframes", &storage.keyframes_label).on(tv.track_lanes.contains_key(&row.id.0)));
                 }
                 v
             })
             .collect();
-        SequenceModel { app, seq, storage, view: tv.time, v_scroll: tv.v_scroll, a_scroll: tv.a_scroll, actions, roll_limits: OnceCell::new() }
+        SequenceModel {
+            app,
+            seq,
+            storage,
+            view: tv.time,
+            v_scroll: tv.v_scroll,
+            a_scroll: tv.a_scroll,
+            extra: Tick::ZERO,
+            work_area: None,
+            actions,
+            roll_limits: OnceCell::new(),
+        }
     }
 
     /// The view and the video and audio pane scrolls the panel left.
@@ -217,6 +236,12 @@ impl<'a> SequenceModel<'a> {
         media_span(it, self.app.session.project.item(it.item)?.duration(), start)
     }
 
+    /// The label colour of clip `it`: its own, or its project item's while clips are shown as their source.
+    fn label_of(&self, it: &TrackItem) -> Label {
+        let source = self.app.ui.timeline.display.source_names.then(|| self.app.session.project.item(it.item)).flatten();
+        source.map_or(it.label, |item| item.label)
+    }
+
     /// `it` as `track` shows it; `copy`: the ghost of the copy a copying drag makes of it, where the copy lands. While
     /// a drag copies, the clip itself stays at home.
     fn clip_info(&self, it: &'a TrackItem, track: ct::TrackId, visible: TimeRange, copy: bool) -> Option<ClipInfo<'_>> {
@@ -230,7 +255,7 @@ impl<'a> SequenceModel<'a> {
             track,
             range,
             name: self.storage.names.get(&it.id.0).map_or(shown.name.as_str(), String::as_str),
-            label: Some(marker_color(shown.label)),
+            label: Some(marker_color(self.label_of(shown))),
             enabled: shown.enabled,
             source: self.media_span(shown, start),
             copy,
@@ -273,11 +298,11 @@ impl<'a> SequenceModel<'a> {
 
 impl ct::TimelineModel for SequenceModel<'_> {
     fn duration(&self) -> Tick {
-        self.seq.duration()
+        self.seq.duration() + self.extra
     }
 
     fn format(&self) -> TimeFormat {
-        TimeFormat::timecode(self.seq.settings.frame_rate).drop_frame(self.seq.settings.drop_frame).display(self.seq.settings.display)
+        self.app.time_format(self.seq)
     }
 
     fn playhead(&self) -> Tick {
@@ -295,9 +320,11 @@ impl ct::TimelineModel for SequenceModel<'_> {
     fn tracks(&self) -> Vec<TrackInfo<'_>> {
         let (tv, rows) = (&self.app.ui.timeline, &self.storage.rows);
         let mut out = Vec::with_capacity(rows.len());
+        // the buttons taken off the headers in the Customize window are not told to the widget
+        let kept = |part: Part| shows(self.app, part);
         for (row, actions) in rows.iter().zip(&self.actions) {
             let pid = TrackId(row.id.0);
-            let detail = row.detail.as_deref();
+            let detail = row.detail.as_deref().filter(|_| kept(Part::Name));
             let info = match row.kind {
                 CKind::Caption => {
                     let Some(tr) = self.seq.caption_tracks.iter().find(|t| t.id == pid) else { continue };
@@ -308,10 +335,10 @@ impl ct::TimelineModel for SequenceModel<'_> {
                         height: None,
                         depth: 0,
                         label: None,
-                        locked: Some(tr.locked),
+                        locked: kept(Part::Lock).then_some(tr.locked),
                         targeted: None,
                         sync_lock: None,
-                        enabled: Some(tr.enabled),
+                        enabled: kept(Part::Output).then_some(tr.enabled),
                         muted: None,
                         solo: None,
                         source_patch: None,
@@ -327,17 +354,17 @@ impl ct::TimelineModel for SequenceModel<'_> {
                         id: row.id,
                         kind,
                         name: &row.name,
-                        height: Some(if video { tv.video_track_h } else { tv.audio_track_h }),
+                        height: Some(self.app.track_height(if video { tv.video_track_h } else { tv.audio_track_h }, pid)),
                         depth: 0,
                         label: tr.label.map(marker_color),
-                        locked: Some(tr.locked),
-                        targeted: Some(self.storage.targeted.contains(&pid)),
-                        sync_lock: Some(tr.sync_lock),
-                        enabled: video.then_some(tr.enabled),
-                        muted: (!video).then_some(tr.muted),
-                        solo: (!video).then_some(tr.solo),
+                        locked: kept(Part::Lock).then_some(tr.locked),
+                        targeted: kept(Part::Target).then(|| self.storage.targeted.contains(&pid)),
+                        sync_lock: kept(Part::SyncLock).then_some(tr.sync_lock),
+                        enabled: (video && kept(Part::Output)).then_some(tr.enabled),
+                        muted: (!video && kept(Part::Mute)).then_some(tr.muted),
+                        solo: (!video && kept(Part::Solo)).then_some(tr.solo),
                         // Every track has its patch slot: an unpatched one stays a target a click patches.
-                        source_patch: Some(ct::SourcePatch::new(&row.name, dest == Some(pid))),
+                        source_patch: kept(Part::SourcePatch).then(|| ct::SourcePatch::new(&row.name, dest == Some(pid))),
                         actions,
                         detail,
                     }
@@ -419,7 +446,7 @@ impl ct::TimelineModel for SequenceModel<'_> {
     }
 
     fn work_area(&self) -> Option<TimeRange> {
-        self.seq.work_area
+        self.work_area
     }
 
     fn pane_scroll(&mut self, pane: ct::TrackPane) -> Option<&mut f32> {
@@ -432,6 +459,9 @@ impl ct::TimelineModel for SequenceModel<'_> {
 
     fn master_volume(&self) -> Option<ct::MasterVolume> {
         use filmcraft_project::mixer::{FADER_MAX_DB, FADER_MIN_DB, LANE_VOLUME, MASTER_STRIP};
+        if self.app.session.state.timeline_ui.mix_track_hidden {
+            return None;
+        }
         let now = self.app.session.playhead();
         let db = self
             .app

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use super::geometry::timeline_extent;
-use super::{Color32, FilmcraftApp, Pos2, Project, Rect, Sequence, Stroke, Tokens, parse_hex_color, pos2};
+use super::{Color32, FilmcraftApp, Pos2, Project, Rect, Sequence, Stroke, Tokens, hex_color, hsv, parse_hex_color, pos2};
 use super::{
     ColorSetting, Sense, color_rect_key, color_setting, controls_arrow, family_contains_prev, family_push, flyout_to_the_right, grace_key, open_pointer_key,
     pill_switch, settings_pill_row,
 };
+use egui::{Align2, CursorIcon};
 use filmcraft_time::Tick;
 
 /// Default minimap indicator colours, used when stored values are missing or malformed.
@@ -14,10 +15,48 @@ pub(super) const DEFAULT_VIDEO_COLOR: Color32 = Color32::from_rgb(0x64, 0xb5, 0x
 pub(super) const DEFAULT_AUDIO_COLOR: Color32 = Color32::from_rgb(0x2e, 0x7d, 0x32);
 pub(super) const DEFAULT_OFFLINE_COLOR: Color32 = Color32::from_rgb(0xd3, 0x2f, 0x2f);
 pub(super) const MINIMAP_FLYOUT_HEIGHT: f32 = 288.0;
+/// First-frame guess for the shorter Effect Controls flyout, until its real height is measured.
+const EFFECTS_FLYOUT_HEIGHT: f32 = 480.0;
+
+/// A colour in CIE Lab, where the distance between two colours is about how different they look.
+fn lab(c: Color32) -> [f32; 3] {
+    let linear = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(c.r()), linear(c.g()), linear(c.b()));
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+    let f = |t: f32| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// The colour that looks most unlike the last twelve of `colors`: of a grid of bright, saturated colours that read on the
+/// slider, the one whose nearest neighbour among them is furthest away.
+fn furthest_color(colors: &[String]) -> String {
+    let recent: Vec<[f32; 3]> = colors.iter().rev().take(12).map(|c| lab(parse_hex_color(c, Color32::GRAY))).collect();
+    let mut best = (f32::MIN, Color32::from_rgb(0xff, 0xd2, 0x3f));
+    for hue in (0..360).step_by(5) {
+        for (saturation, value) in [(0.45, 1.0), (0.7, 0.85), (0.7, 1.0), (1.0, 0.75), (1.0, 1.0)] {
+            let candidate = hsv(hue as f32, saturation, value);
+            let at = lab(candidate);
+            let nearest = recent
+                .iter()
+                .map(|other| ((at[0] - other[0]).powi(2) + (at[1] - other[1]).powi(2) + (at[2] - other[2]).powi(2)).sqrt())
+                .fold(f32::MAX, f32::min);
+            if nearest > best.0 {
+                best = (nearest, candidate);
+            }
+        }
+    }
+    hex_color(best.1)
+}
 
 pub(super) fn state_reset(ctx: &egui::Context) {
     let pointer = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(pos2(-1e9, -1e9));
-    let flyout_id = egui::Id::unique("timeline-zoombar-minimap-flyout");
+    let flyout_id = super::host::id("timeline-zoombar-minimap-flyout");
     ctx.data_mut(|d| {
         d.insert_temp(open_pointer_key(), pointer);
         d.insert_temp(flyout_id.with("rect"), Rect::NOTHING);
@@ -55,7 +94,7 @@ pub(in crate::panels::timeline) fn zoom_scrollbar_with_minimap(
     super::zoom_bar::zoom_scrollbar_with_layers(
         app,
         ui,
-        super::zoom_bar::ZoomBarSurface { bar, view_w, seq, frame_seconds, tokens: t },
+        super::zoom_bar::ZoomBarSurface { bar, view_w, seq: Some(seq), seq_seconds: seq.duration().seconds(), frame_seconds, tokens: t },
         draw_clips_for_sequence,
         draw_position_for_sequence,
     );
@@ -80,28 +119,29 @@ pub(super) fn settings_rows(
     // Slider Minimap: a pill switch like the rows above, with an arrow promising more settings --
     // hovering the row opens the Minimap Settings flyout, as wide as this menu. While the minimap
     // is OFF the label is greyed out, the arrow is gone, and hovering opens nothing.
+    let effects = super::host::current() == super::host::BarHost::Effects;
     let minimap_on = settings.slider_minimap;
-    let (row, _) = ui.allocate_exact_size(egui::vec2(content_w, 30.0), Sense::hover());
-    let label = tl!("Slider Minimap");
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+    // Effect Controls' slider calls it plain "Minimap": its map holds the indicators only, no clips
+    let label = if effects { tl!("Minimap") } else { tl!("Slider Minimap") };
     // off: a darker grey than the other dimmed labels, so the dead row reads as dead
     let label_color = if minimap_on { t.text } else { t.text_faint };
     let galley = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.5), label_color);
-    let group_w = sw_w + 10.0 + galley.size().x;
-    let x0 = row.min.x + ((content_w - group_w) / 2.0).max(0.0);
+    let x0 = super::slider_controls::pill_x(ui, row, label, false);
     let sw = Rect::from_min_size(pos2(x0, row.center().y - 8.0), egui::vec2(sw_w, 16.0));
-    let c = pill_switch(ui, sw, minimap_on, t, egui::Id::unique("timeline-zoombar-minimap"), tl!("Slider Minimap"));
+    let c = pill_switch(ui, sw, minimap_on, t, super::host::id("timeline-zoombar-minimap"), label);
     ui.painter().galley(pos2(x0 + sw_w + 10.0, row.center().y - galley.size().y / 2.0), galley, label_color);
     if minimap_on {
         // the same side-aware arrow as the Controls row, at the same distance from the wall
         controls_arrow(ui, row, content_w, content_right, flyout_to_the_right(ui, row, content_right, CONTENT_W), t.text_dim);
     }
-    auto.add("timeline.zoomBar.settings.sliderMinimap", c.rect, tl!("Slider Minimap"));
+    auto.add("timeline.zoomBar.settings.sliderMinimap", c.rect, label);
     if c.clicked() {
         settings.slider_minimap = !settings.slider_minimap;
         if !settings.slider_minimap {
             // turning the minimap off kills its flyout in the SAME click -- no grace period,
             // nothing keeps ticking for a setting that is gone
-            let flyout_id = egui::Id::unique("timeline-zoombar-minimap-flyout");
+            let flyout_id = super::host::id("timeline-zoombar-minimap-flyout");
             ui.data_mut(|d| {
                 d.insert_temp(flyout_id.with("open"), false);
                 d.insert_temp(grace_key(), -1e9f64);
@@ -118,7 +158,7 @@ pub(super) fn settings_rows(
     // the Timeline's layer) and for the flyout (its own Area, a different layer), which is exactly
     // why the flyout used to vanish the moment the pointer left the row. A 300 ms grace after the
     // last hit covers any one-frame hole in the geometry.
-    let flyout_id = egui::Id::unique("timeline-zoombar-minimap-flyout");
+    let flyout_id = super::host::id("timeline-zoombar-minimap-flyout");
     let rect_key = flyout_id.with("rect");
     let height_key = flyout_id.with("height");
     let stamp_key = flyout_id.with("stamp");
@@ -128,6 +168,7 @@ pub(super) fn settings_rows(
     let mut fill = settings.fill_clips;
     let mut pri = settings.prioritise_audio;
     let mut pos_ind = settings.show_position_indicator;
+    let mut keyframes = settings.effects_bar.keyframe_indicators;
     // Beside the settings menu, never on top of it: to the right when the screen has room for it
     // there, otherwise to the left of the menu. Bottom-aligned with the menu's bottom edge and
     // always fully opaque -- an egui Area fades in by default, which is what made a flipped flyout
@@ -143,11 +184,13 @@ pub(super) fn settings_rows(
     let to_the_right = if was_open { ui.data(|d| d.get_temp::<bool>(side_key)).unwrap_or(fits_right) } else { fits_right };
     let x = if to_the_right { popup_right + gap } else { (popup_left - gap - flyout_w).max(screen.left()) };
     let popup_bottom = row.max.y + f32::from(margin.bottom);
-    let flyout_h = ui.data(|d| d.get_temp::<f32>(height_key)).unwrap_or(MINIMAP_FLYOUT_HEIGHT);
+    let flyout_h = ui.data(|d| d.get_temp::<f32>(height_key)).unwrap_or(if effects { EFFECTS_FLYOUT_HEIGHT } else { MINIMAP_FLYOUT_HEIGHT });
     let alternate_top = settings.alternate_slider_position;
-    let y = if alternate_top { row.center().y - flyout_h / 2.0 } else { popup_bottom - flyout_h };
+    // Effect Controls' flyout is centred on its row, as the Controls flyout is
+    let y = if alternate_top || effects { row.center().y - flyout_h / 2.0 } else { popup_bottom - flyout_h };
     let y = y.clamp(screen.top(), (screen.bottom() - flyout_h).max(screen.top()));
-    let (x, y) = if was_open { ui.data(|d| d.get_temp::<Pos2>(pos_key)).map_or((x, y), |p| (p.x, p.y)) } else { (x, y) };
+    // (its height is measured, not guessed, so it is placed afresh every pass rather than kept from the opening)
+    let (x, y) = if was_open && !effects { ui.data(|d| d.get_temp::<Pos2>(pos_key)).map_or((x, y), |p| (p.x, p.y)) } else { (x, y) };
     let flyout_rect = Rect::from_min_size(pos2(x, y), egui::vec2(flyout_w, flyout_h));
     // the keep-alive frame around the menu: the pointer may travel anywhere on the menu or in a
     // 24 pt ring of gaps around it (and across the gap strip to the flyout) without losing it
@@ -166,7 +209,7 @@ pub(super) fn settings_rows(
     // matter where the pointer goes.
     let keep = ui.data(|d| d.get_temp::<f64>(grace_key())).unwrap_or(-1e9);
     // the row is live only while the minimap is on: off, hovering it opens nothing
-    let row_hot = over(row) && settings.slider_minimap;
+    let row_hot = over(row) && minimap_on;
     let keep_alive = row_hot
         || over(menu)
         || over(side)
@@ -174,8 +217,11 @@ pub(super) fn settings_rows(
         || over(around)
         || over(prev_flyout)
         || over(flyout_rect)
-        || pointer.is_some_and(|p| family_contains_prev(ui, p))
-        || now - keep < 3.0;
+        || pointer.is_some_and(|p| family_contains_prev(ui, p));
+    // Nothing moves when the pointer rests away from the flyout, so no input arrives to take it
+    // away: the grace periods below ask for their own repaint when they run out.
+    let held = keep_alive;
+    let keep_alive = held || now - keep < 3.0;
     // The ROW opens the flyout -- and only on a real hover of it. The menu appears under the
     // cursor, often right on this row, and "the menu opens default" means the flyout must never
     // pop up just because it landed there: the pointer has to move first.
@@ -185,9 +231,17 @@ pub(super) fn settings_rows(
     // everything else (the gap strips, the flyout itself, the colour pickers) only KEEPS it open;
     // the flyout never exists at all while the minimap is off
     let stamp = ui.data(|d| d.get_temp::<f64>(stamp_key)).unwrap_or(-1e9);
-    let open = settings.slider_minimap && (trigger || (was_open && (keep_alive || now - stamp < 0.3)));
-    if open {
+    let open = minimap_on && (trigger || (was_open && (keep_alive || now - stamp < 3.0)));
+    // the stamp is the last moment something kept the flyout: a flyout that is only riding out its 0.3 s must not
+    // stamp itself, or it would never run out
+    if open && (trigger || held) {
         ui.data_mut(|d| d.insert_temp(stamp_key, now));
+    }
+    // one window at a time: opening this one takes Overflow's away
+    if trigger {
+        ui.data_mut(|d| d.insert_temp(super::host::id("effects-zoombar-overflow-flyout").with("open"), false));
+    }
+    if open {
         ui.data_mut(|d| d.insert_temp(side_key, to_the_right));
         if !was_open {
             ui.data_mut(|d| d.insert_temp(pos_key, pos2(x, y)));
@@ -197,45 +251,44 @@ pub(super) fn settings_rows(
         ui.data_mut(|d| d.remove_temp::<Pos2>(pos_key));
     }
     ui.data_mut(|d| d.insert_temp(flyout_id.with("open"), open));
+    if open && !held {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
     if open {
         // This flyout may overlap its parent when neither side has enough room. Keep it above
         // both the settings popup and any Timeline surface underneath so a switch click cannot
         // leak through to the slider or menu below.
         let panel = egui::Area::new(flyout_id).order(egui::Order::Debug).fixed_pos(pos2(x, y)).fade_in(false).interactable(true).show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            super::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_min_width(CONTENT_W + 16.0);
                 ui.set_max_width(CONTENT_W + 16.0);
-                // Show Whole Timeline: with it on the minimap is locked to the full Timeline
-                // extent, so the "you are here" line can travel past the last clip.
-                let (frow, _) = ui.allocate_exact_size(egui::vec2(CONTENT_W, 30.0), Sense::hover());
-                let flabel = tl!("Show Whole Timeline");
-                let fgalley = ui.painter().layout_no_wrap(flabel.to_string(), Tokens::ui(11.5), t.text);
-                let fsw_w = 34.0;
-                let fgroup_w = fsw_w + 10.0 + fgalley.size().x;
-                let fx0 = frow.min.x + ((CONTENT_W - fgroup_w) / 2.0).max(0.0);
-                let fsw = Rect::from_min_size(pos2(fx0, frow.center().y - 8.0), egui::vec2(fsw_w, 16.0));
-                let c = pill_switch(ui, fsw, whole, t, egui::Id::unique("timeline-zoombar-minimap-whole"), tl!("Show Whole Timeline"));
-                ui.painter().galley(pos2(fx0 + fsw_w + 10.0, frow.center().y - fgalley.size().y / 2.0), fgalley, t.text);
-                auto.add("timeline.zoomBar.settings.showWholeTimeline", c.rect, tl!("Show Whole Timeline"));
-                if c.clicked() {
-                    whole = !whole;
-                }
-                // Prioritise Audio: where an audio clip and a video clip sit at the same place
-                // the audio shows on top of the video instead of under it.
-                let (prow, _) = ui.allocate_exact_size(egui::vec2(CONTENT_W, 30.0), Sense::hover());
-                let plabel = tl!("Prioritise Audio");
-                let pgalley = ui.painter().layout_no_wrap(plabel.to_string(), Tokens::ui(11.5), t.text);
-                let pgroup_w = fsw_w + 10.0 + pgalley.size().x;
-                let px0 = prow.min.x + ((CONTENT_W - pgroup_w) / 2.0).max(0.0);
-                let psw = Rect::from_min_size(pos2(px0, prow.center().y - 8.0), egui::vec2(fsw_w, 16.0));
-                let c = pill_switch(ui, psw, pri, t, egui::Id::unique("timeline-zoombar-minimap-pri-audio"), tl!("Prioritise Audio"));
-                ui.painter().galley(pos2(px0 + fsw_w + 10.0, prow.center().y - pgalley.size().y / 2.0), pgalley, t.text);
-                auto.add("timeline.zoomBar.settings.prioritiseAudio", c.rect, tl!("Prioritise Audio"));
-                if c.clicked() {
-                    pri = !pri;
+                if !effects {
+                    // Show Whole Timeline: with it on the minimap is locked to the full Timeline
+                    // extent, so the "you are here" line can travel past the last clip.
+                    let row_w = ui.available_width();
+                    let c = settings_pill_row(ui, t, row_w, tl!("Show Whole Timeline"), super::host::id("timeline-zoombar-minimap-whole"), whole, None);
+                    auto.add("timeline.zoomBar.settings.showWholeTimeline", c.rect, tl!("Show Whole Timeline"));
+                    if c.clicked() {
+                        whole = !whole;
+                    }
+                    // Prioritise Audio: where an audio clip and a video clip sit at the same place
+                    // the audio shows on top of the video instead of under it.
+                    let c = settings_pill_row(ui, t, row_w, tl!("Prioritise Audio"), super::host::id("timeline-zoombar-minimap-pri-audio"), pri, None);
+                    auto.add("timeline.zoomBar.settings.prioritiseAudio", c.rect, tl!("Prioritise Audio"));
+                    if c.clicked() {
+                        pri = !pri;
+                    }
                 }
                 // Position Indicator: the "you are here" line on the slider. Off: hidden.
-                let c = settings_pill_row(ui, t, CONTENT_W, tl!("Position Indicator"), egui::Id::unique("timeline-zoombar-minimap-pos-ind"), pos_ind, None);
+                let c = settings_pill_row(
+                    ui,
+                    t,
+                    ui.available_width(),
+                    tl!("Position Indicator"),
+                    super::host::id("timeline-zoombar-minimap-pos-ind"),
+                    pos_ind,
+                    None,
+                );
                 auto.add("timeline.zoomBar.settings.positionIndicator", c.rect, "Position Indicator");
                 // A click routed to the parent layer must still operate the visible switch.
                 let switch_clicked_at = ui.input(|input| {
@@ -247,19 +300,34 @@ pub(super) fn settings_rows(
                     family_push(ui, c.rect);
                     ui.data_mut(|data| data.insert_temp(grace_key(), now));
                 }
-                // Fill Clips: on, the minimap's clips are filled in; off (default), outlines.
-                ui.separator();
-                let (grow, _) = ui.allocate_exact_size(egui::vec2(CONTENT_W, 30.0), Sense::hover());
-                let glabel = tl!("Fill Clips");
-                let ggalley = ui.painter().layout_no_wrap(glabel.to_string(), Tokens::ui(11.5), t.text);
-                let ggroup_w = fsw_w + 10.0 + ggalley.size().x;
-                let gxp = grow.min.x + ((CONTENT_W - ggroup_w) / 2.0).max(0.0);
-                let gsw = Rect::from_min_size(pos2(gxp, grow.center().y - 8.0), egui::vec2(fsw_w, 16.0));
-                let c = pill_switch(ui, gsw, fill, t, egui::Id::unique("timeline-zoombar-minimap-fill"), tl!("Fill Clips"));
-                ui.painter().galley(pos2(gxp + fsw_w + 10.0, grow.center().y - ggalley.size().y / 2.0), ggalley, t.text);
-                auto.add("timeline.zoomBar.settings.fillClips", c.rect, tl!("Fill Clips"));
-                if c.clicked() {
-                    fill = !fill;
+                if effects {
+                    // Keyframe Indicators: a diamond on the slider at every keyframe of the selected clips, its fill by
+                    // how many keyframes stand on that frame
+                    let c = settings_pill_row(
+                        ui,
+                        t,
+                        ui.available_width(),
+                        tl!("Keyframe Indicators"),
+                        super::host::id("effects-zoombar-keyframes"),
+                        keyframes,
+                        None,
+                    );
+                    auto.add("timeline.zoomBar.settings.keyframeIndicators", c.rect, "Keyframe Indicators");
+                    if c.clicked() {
+                        keyframes = !keyframes;
+                        family_push(ui, c.rect);
+                        ui.data_mut(|data| data.insert_temp(grace_key(), now));
+                    }
+                    ui.separator();
+                }
+                if !effects {
+                    // Fill Clips: on, the minimap's clips are filled in; off (default), outlines.
+                    ui.separator();
+                    let c = settings_pill_row(ui, t, ui.available_width(), tl!("Fill Clips"), super::host::id("timeline-zoombar-minimap-fill"), fill, None);
+                    auto.add("timeline.zoomBar.settings.fillClips", c.rect, tl!("Fill Clips"));
+                    if c.clicked() {
+                        fill = !fill;
+                    }
                 }
                 // Position Indicator Color: the colour of the "you are here" line. One call --
                 // copy this line for every future colour setting.
@@ -271,50 +339,94 @@ pub(super) fn settings_rows(
                     &mut settings.position_indicator_color,
                     ColorSetting {
                         automation_id: "timeline.zoomBar.settings.positionIndicatorColor",
-                        id: egui::Id::unique("timeline-zoombar-minimap-color"),
+                        id: super::host::id("timeline-zoombar-minimap-color"),
                         label: tl!("Position Indicator Color:"),
                         default: "#5895ec",
                     },
                 );
-                changed |= color_setting(
-                    ui,
-                    auto,
-                    t,
-                    prev_flyout,
-                    &mut settings.video_indicator_color,
-                    ColorSetting {
-                        automation_id: "timeline.zoomBar.settings.videoIndicatorColor",
-                        id: egui::Id::unique("timeline-zoombar-minimap-video-color"),
-                        label: tl!("Video Indicator Color:"),
-                        default: "#64b5f6",
-                    },
-                );
-                changed |= color_setting(
-                    ui,
-                    auto,
-                    t,
-                    prev_flyout,
-                    &mut settings.audio_indicator_color,
-                    ColorSetting {
-                        automation_id: "timeline.zoomBar.settings.audioIndicatorColor",
-                        id: egui::Id::unique("timeline-zoombar-minimap-audio-color"),
-                        label: tl!("Audio Indicator Color:"),
-                        default: "#2e7d32",
-                    },
-                );
-                changed |= color_setting(
-                    ui,
-                    auto,
-                    t,
-                    prev_flyout,
-                    &mut settings.offline_indicator_color,
-                    ColorSetting {
-                        automation_id: "timeline.zoomBar.settings.offlineIndicatorColor",
-                        id: egui::Id::unique("timeline-zoombar-minimap-offline-color"),
-                        label: tl!("Offline Indicator Color:"),
-                        default: "#d32f2f",
-                    },
-                );
+                if !effects {
+                    changed |= color_setting(
+                        ui,
+                        auto,
+                        t,
+                        prev_flyout,
+                        &mut settings.video_indicator_color,
+                        ColorSetting {
+                            automation_id: "timeline.zoomBar.settings.videoIndicatorColor",
+                            id: super::host::id("timeline-zoombar-minimap-video-color"),
+                            label: tl!("Video Indicator Color:"),
+                            default: "#64b5f6",
+                        },
+                    );
+                    changed |= color_setting(
+                        ui,
+                        auto,
+                        t,
+                        prev_flyout,
+                        &mut settings.audio_indicator_color,
+                        ColorSetting {
+                            automation_id: "timeline.zoomBar.settings.audioIndicatorColor",
+                            id: super::host::id("timeline-zoombar-minimap-audio-color"),
+                            label: tl!("Audio Indicator Color:"),
+                            default: "#2e7d32",
+                        },
+                    );
+                    changed |= color_setting(
+                        ui,
+                        auto,
+                        t,
+                        prev_flyout,
+                        &mut settings.offline_indicator_color,
+                        ColorSetting {
+                            automation_id: "timeline.zoomBar.settings.offlineIndicatorColor",
+                            id: super::host::id("timeline-zoombar-minimap-offline-color"),
+                            label: tl!("Offline Indicator Color:"),
+                            default: "#d32f2f",
+                        },
+                    );
+                }
+                if effects {
+                    // one row for each colour: "1 Keyframe", "2 Keyframes"...
+                    let colors = &mut settings.effects_bar.keyframe_colors;
+                    for n in 0..colors.len() {
+                        let label = if n == 0 { tl!("1 Keyframe:").to_string() } else { tlf!("{count} Keyframes:", count = n + 1) };
+                        let automation_id = format!("timeline.zoomBar.settings.keyframeColor{}", n + 1);
+                        let default = filmcraft_project::DEFAULT_KEYFRAME_COLORS[n % filmcraft_project::DEFAULT_KEYFRAME_COLORS.len()];
+                        changed |= color_setting(
+                            ui,
+                            auto,
+                            t,
+                            prev_flyout,
+                            &mut colors[n],
+                            ColorSetting {
+                                automation_id: &automation_id,
+                                id: super::host::id("effects-zoombar-keyframe-color").with(n),
+                                label: &label,
+                                default,
+                            },
+                        );
+                    }
+                    // Add New Color: one more keyframe count with a colour, the one furthest from the last twelve
+                    if colors.len() < filmcraft_project::MAX_KEYFRAME_COLORS {
+                        let (brow, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+                        let button = Rect::from_center_size(brow.center(), egui::vec2(brow.width() - 40.0, 24.0));
+                        let resp = ui.interact(button, super::host::id("effects-zoombar-add-color"), Sense::click());
+                        auto.add_response("timeline.zoomBar.settings.addKeyframeColor", &resp, tl!("Add New Color"));
+                        if resp.hovered() {
+                            crate::panels::timeline::scrollbars::slider_cursor(ui.ctx(), CursorIcon::PointingHand);
+                        }
+                        let fill = if resp.hovered() { t.switch_border.gamma_multiply(0.55) } else { t.switch_border.gamma_multiply(0.35) };
+                        ui.painter().rect_filled(button, 4.0, fill);
+                        ui.painter().text(button.center(), Align2::CENTER_CENTER, tl!("Add New Color"), Tokens::ui(11.5), t.text);
+                        if resp.clicked() {
+                            let next = furthest_color(colors);
+                            colors.push(next);
+                            changed = true;
+                            family_push(ui, brow);
+                            ui.data_mut(|data| data.insert_temp(grace_key(), now));
+                        }
+                    }
+                }
             });
         });
         auto.add("timeline.zoomBar.settings.minimapFlyout", panel.response.rect, "Minimap Settings");
@@ -334,6 +446,10 @@ pub(super) fn settings_rows(
         settings.prioritise_audio = pri;
         changed = true;
     }
+    if keyframes != settings.effects_bar.keyframe_indicators {
+        settings.effects_bar.keyframe_indicators = keyframes;
+        changed = true;
+    }
     if pos_ind != settings.show_position_indicator {
         settings.show_position_indicator = pos_ind;
         changed = true;
@@ -345,6 +461,10 @@ pub(super) fn settings_rows(
         && !ui.data(|d| d.get_temp::<Rect>(color_rect_key())).unwrap_or(Rect::NOTHING).contains(pos)
     {
         ui.data_mut(|d| d.insert_temp(grace_key(), -1e9f64));
+    }
+    if effects {
+        // Overflow sits under the Minimap: Effect Controls' slider alone has it
+        changed |= super::overflow::overflow_rows(auto, ui, settings, content_w, content_right, t);
     }
     changed
 }
@@ -371,7 +491,9 @@ pub(super) fn draw_position_indicator(app: &FilmcraftApp, ui: &egui::Ui, bar: Re
     // marker is CENTERED on the true window (min width 2 pt, grown symmetrically): under a
     // center-zoom the view's center never moves, so the marker must never drift either -- growing
     // it to the right instead is what made it hop a pixel near the Maximum Zoom Level.
-    if app.session.state.timeline_ui.slider_minimap && app.session.state.timeline_ui.show_position_indicator {
+    // Effect Controls' slider has no minimap, and shows the indicator without one
+    let has_map = app.session.state.timeline_ui.slider_minimap;
+    if has_map && app.session.state.timeline_ui.show_position_indicator {
         let scroll = if app.ui.timeline.scroll.is_finite() { app.ui.timeline.scroll.max(0.0) } else { 0.0 };
         let vis_s = if vis.is_finite() && vis > 0.0 { vis } else { minimap_span };
         let a = minimap_x(scroll);
@@ -390,12 +512,24 @@ pub(super) fn draw_position_indicator(app: &FilmcraftApp, ui: &egui::Ui, bar: Re
             parse_hex_color(&app.session.state.timeline_ui.position_indicator_color, DEFAULT_POS_COLOR)
         };
         let alternate = app.session.state.timeline_ui.alternate_slider_position;
-        p.rect_filled(position_indicator_rect(bar, x0, x1, alternate), 0.0, marker);
+        p.rect_filled(position_indicator_rect(bar, x0, x1, alternate, ui.ctx().pixels_per_point()), 0.0, marker);
     }
 }
 
-fn position_indicator_rect(bar: Rect, x0: f32, x1: f32, alternate: bool) -> Rect {
-    let (top, bottom) = if alternate { (bar.max.y + 1.0, bar.max.y + 3.0) } else { (bar.min.y - 3.0, bar.min.y - 1.0) };
+/// The indicator's rectangle: 2 points high, with a gap of a whole number of screen pixels (at least 1 point) to the slider,
+/// so the gap is the same on every slider wherever its edge falls between two pixels.
+fn position_indicator_rect(bar: Rect, x0: f32, x1: f32, alternate: bool, pixels_per_point: f32) -> Rect {
+    let px = |points: f32| (points * pixels_per_point).round().max(1.0) / pixels_per_point;
+    let gap = (pixels_per_point.max(1.0).ceil()) / pixels_per_point;
+    let height = px(2.0);
+    let snap = |y: f32| (y * pixels_per_point).round() / pixels_per_point;
+    let (top, bottom) = if alternate {
+        let top = snap(bar.max.y) + gap;
+        (top, top + height)
+    } else {
+        let bottom = snap(bar.min.y) - gap;
+        (bottom - height, bottom)
+    };
     Rect::from_min_max(pos2(x0, top), pos2(x1, bottom))
 }
 
@@ -407,8 +541,8 @@ mod position_indicator_tests {
     #[test]
     fn viewport_marker_tracks_the_alternate_slider_side() {
         let bar = Rect::from_min_max(pos2(10.0, 40.0), pos2(110.0, 48.0));
-        let above = position_indicator_rect(bar, 20.0, 80.0, false);
-        let below = position_indicator_rect(bar, 20.0, 80.0, true);
+        let above = position_indicator_rect(bar, 20.0, 80.0, false, 1.0);
+        let below = position_indicator_rect(bar, 20.0, 80.0, true, 1.0);
 
         assert!(above.max.y < bar.min.y, "the default blue marker must sit above the minimap track");
         assert!(below.min.y > bar.max.y, "the alternate blue marker must sit below the top-positioned minimap track");

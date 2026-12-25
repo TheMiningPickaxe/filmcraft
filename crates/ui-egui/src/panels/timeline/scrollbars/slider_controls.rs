@@ -1,6 +1,6 @@
 use super::{
     Align2, Color32, CursorIcon, Drag, FilmcraftApp, Pos2, Rect, Sense, Tokens, close_zoombar_popup, family_contains_prev, family_push, grace_key, pos2,
-    setting_hint, vec2,
+    setting_hint_at, vec2,
 };
 #[cfg(test)]
 use super::{flush_pending_zoombar_view_change, normalize_hex_edit, zoom_bar, zoombar_settings_popup};
@@ -55,20 +55,62 @@ pub fn pill_switch(ui: &mut egui::Ui, r: Rect, on: bool, t: &Tokens, id: egui::I
     resp.on_hover_text(label)
 }
 
-/// One centered pill row of a slider settings menu: a label and its switch, over the row's full
-/// width so the rows line up and nothing sits off-center in the popup.
+/// A settings menu switch's width, the room between it and its label, the room a question mark takes after the label
+/// and how far after the label its middle stands.
+const PILL_W: f32 = 34.0;
+const PILL_GAP: f32 = 10.0;
+const HINT_ROOM: f32 = 20.0;
+pub(super) const HINT_AT: f32 = 14.0;
+
+/// Where the switch column of rows as wide as `row` starts, given its `widest` label, the `mean` width of its labels and
+/// the room `trail` that has to stay after the widest. Labels start in one line and end raggedly, so a column centred by
+/// its widest row alone reads as standing to the left: it is centred between the widest and the mean instead. A
+/// question mark is too faint to count.
+pub(crate) fn column_x(row: Rect, widest: f32, mean: f32, trail: f32) -> f32 {
+    let free = row.width() - (PILL_W + PILL_GAP);
+    row.min.x + ((free - (widest + mean) / 2.0) / 2.0).min(free - widest - trail).max(0.0)
+}
+
+/// Where the switch of a settings menu's row starts. The switch rows that stand one under another, the minimap's and
+/// Overflow's with their arrows among them, share one column ([`column_x`]); a row on its own is in the middle by itself.
+pub(super) fn pill_x(ui: &egui::Ui, row: Rect, label: &str, hinted: bool) -> f32 {
+    let menu = [
+        tl!("Smooth Animations"),
+        tl!("Invert Scrolling"),
+        tl!("Control Track Sliders"),
+        tl!("Playhead Centering"),
+        tl!("Alternate Slider Position"),
+        tl!("Snap to Tracks"),
+        tl!("Decouple Edges"),
+    ];
+    let minimap = [tl!("Show Whole Timeline"), tl!("Prioritise Audio"), tl!("Position Indicator"), tl!("Keyframe Indicators")];
+    let with_arrow = [tl!("Slider Minimap"), tl!("Minimap"), tl!("Overflow")];
+    let column: &[&str] = if menu.contains(&label) || with_arrow.contains(&label) {
+        &menu
+    } else if minimap.contains(&label) {
+        &minimap
+    } else {
+        &[]
+    };
+    let width = |label: &str| ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.5), Color32::WHITE).size().x;
+    let own = width(label);
+    let widest = column.iter().map(|label| width(label)).fold(own, f32::max);
+    let mean = if column.is_empty() { own } else { column.iter().map(|label| width(label)).sum::<f32>() / column.len() as f32 };
+    column_x(row, widest, mean, if hinted { HINT_ROOM } else { 0.0 })
+}
+
+/// One pill row of a slider settings menu: a switch and its label ([`pill_x`]), with a question mark right after the
+/// label when there is something to explain.
 pub fn settings_pill_row(ui: &mut egui::Ui, t: &Tokens, row_w: f32, label: &str, id: egui::Id, on: bool, hint: Option<&str>) -> egui::Response {
     let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), Sense::hover());
     let galley = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.5), t.text);
-    let sw_w = 34.0;
-    let group_w = sw_w + 10.0 + galley.size().x;
-    let x0 = row.min.x + ((row_w - group_w) / 2.0).max(0.0);
-    let sw = Rect::from_min_size(pos2(x0, row.center().y - 8.0), egui::vec2(sw_w, 16.0));
+    let x0 = pill_x(ui, row, label, hint.is_some());
+    let sw = Rect::from_min_size(pos2(x0, row.center().y - 8.0), egui::vec2(PILL_W, 16.0));
     let c = pill_switch(ui, sw, on, t, id, label);
-    let label_pos = pos2(x0 + sw_w + 10.0, row.center().y - galley.size().y / 2.0);
+    let label_pos = pos2(x0 + PILL_W + PILL_GAP, row.center().y - galley.size().y / 2.0);
     ui.painter().galley(label_pos, galley.clone(), t.text);
     if let Some(hint) = hint {
-        setting_hint(ui, row, hint);
+        setting_hint_at(ui, pos2(label_pos.x + galley.size().x + HINT_AT, row.center().y), hint);
     }
     c
 }
@@ -322,21 +364,26 @@ pub fn conflicting_commands(app: &FilmcraftApp, track: bool, slot: usize, shown:
     conflicting_commands_for(app, test_slider_profile(track).command, slot, shown)
 }
 
-pub fn binding_conflicts_for(app: &FilmcraftApp, command: fn(usize) -> Option<(&'static str, &'static str)>, slot: usize, shown: &str) -> bool {
-    !conflicting_commands_for(app, command, slot, shown).is_empty()
+#[cfg(test)]
+fn conflicting_commands_for(app: &FilmcraftApp, command: fn(usize) -> Option<(&'static str, &'static str)>, slot: usize, shown: &str) -> Vec<String> {
+    conflicting_commands_among(&app.session.shortcuts.flat_bindings(), command, slot, shown)
 }
 
-fn conflicting_commands_for(app: &FilmcraftApp, command: fn(usize) -> Option<(&'static str, &'static str)>, slot: usize, shown: &str) -> Vec<String> {
+/// The commands that share `shown` with `command(slot)`, looked up in `bindings`: the flattened shortcut list, which is
+/// costly to build, so a drawing pass builds it once and hands it to every row.
+fn conflicting_commands_among(
+    bindings: &[filmcraft_engine::shortcuts::FlatBinding],
+    command: fn(usize) -> Option<(&'static str, &'static str)>,
+    slot: usize,
+    shown: &str,
+) -> Vec<String> {
     let Some((own_command, _)) = command(slot) else { return Vec::new() };
     if shown.is_empty() || shown == "Unbound" {
         return Vec::new();
     }
     let chord = filmcraft_engine::shortcuts::Chord::parse(shown).ok();
     let platform = filmcraft_engine::shortcuts::Platform::current();
-    let mut commands = app
-        .session
-        .shortcuts
-        .flat_bindings()
+    let mut commands = bindings
         .iter()
         .filter_map(|binding| {
             if binding.panel.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case("Timeline")) {
@@ -389,6 +436,21 @@ fn are_separate_slider_surfaces(first: &str, second: &str) -> bool {
 
 // The flyout rows share their capture and popup state in one drawing pass.
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
+/// The shortcut list the conflict checks read. Building it walks every command, so it is kept until a binding or the
+/// language changes, not rebuilt for every frame a flyout is open.
+fn cached_flat_bindings(app: &FilmcraftApp, ctx: &egui::Context) -> std::sync::Arc<Vec<filmcraft_engine::shortcuts::FlatBinding>> {
+    let key = egui::Id::unique("tl-flat-bindings");
+    let stamp = (app.session.shortcuts.revision(), crate::i18n::generation());
+    if let Some((kept, list)) = ctx.data(|d| d.get_temp::<((u64, u64), std::sync::Arc<Vec<filmcraft_engine::shortcuts::FlatBinding>>)>(key))
+        && kept == stamp
+    {
+        return list;
+    }
+    let list = std::sync::Arc::new(app.session.shortcuts.flat_bindings());
+    ctx.data_mut(|d| d.insert_temp(key, (stamp, std::sync::Arc::clone(&list))));
+    list
+}
+
 pub fn hover_flyout(
     app: &mut FilmcraftApp,
     ui: &mut egui::Ui,
@@ -403,6 +465,8 @@ pub fn hover_flyout(
     items: &[(&str, &str, usize)],
 ) -> bool {
     let listening_width = ui.ctx().data(|d| d.get_temp::<Option<usize>>(controls_listen_key())).flatten();
+    // every row's conflict check reads the same shortcut list: build it once per pass, not once per row
+    let flat = cached_flat_bindings(app, ui.ctx());
     let mods = ui.input(|i| i.modifiers);
     let mut live_parts = Vec::new();
     if mods.ctrl || mods.mac_cmd {
@@ -445,7 +509,7 @@ pub fn hover_flyout(
             (0.0, String::new())
         };
         let warning_space = if let Some(other_slot) = secondary_slot {
-            if binding_conflicts_for(app, profile.command, other_slot, &sequence_binding) { 80.0 } else { 48.0 }
+            if !conflicting_commands_among(&flat, profile.command, other_slot, &sequence_binding).is_empty() { 80.0 } else { 48.0 }
         } else {
             48.0
         };
@@ -466,7 +530,7 @@ pub fn hover_flyout(
     // the height is remembered from the last opening; a FRESH opening must not travel on the
     // first frame, so the guess is what the popup frame draws: one 28 pt row per item plus the
     // frame's top/bottom margins (the measured height replaces the guess afterwards)
-    let frame = egui::Frame::popup(ui.style());
+    let frame = super::popup_frame(ui.style());
     let row_count = items.len() + usize::from(profile.show_control_tracks_angle && app.session.state.timeline_ui.control_tracks);
     let flyout_h = row_count as f32 * 28.0
         + row_count.saturating_sub(1) as f32 * ui.spacing().item_spacing.y
@@ -501,8 +565,11 @@ pub fn hover_flyout(
         || over(around)
         || over(prev_flyout)
         || over(flyout_rect)
-        || pointer.is_some_and(|p| family_contains_prev(ui, p))
-        || now - keep < 3.0;
+        || pointer.is_some_and(|p| family_contains_prev(ui, p));
+    // Nothing moves when the pointer rests away from the flyout, so no input arrives to take it
+    // away: the grace periods below ask for their own repaint when they run out.
+    let held = keep_alive;
+    let keep_alive = held || now - keep < 3.0;
     // the ROW opens it -- and only on a real hover of it: the menu appears under the cursor, often
     // right on this row, so the pointer has to move first
     let opened_at = ui.data(|d| d.get_temp::<Pos2>(open_pointer_key())).unwrap_or(pos2(-1e9, -1e9));
@@ -510,14 +577,19 @@ pub fn hover_flyout(
     let trigger = row_hot && moved;
     let was_open = ui.data(|d| d.get_temp::<bool>(flyout_id.with("open"))).unwrap_or(false);
     let stamp = ui.data(|d| d.get_temp::<f64>(stamp_key)).unwrap_or(-1e9);
-    let open = open_now && (trigger || (was_open && (keep_alive || now - stamp < 0.3)));
-    if open {
+    let open = open_now && (trigger || (was_open && (keep_alive || now - stamp < 3.0)));
+    // the stamp is the last moment something kept the flyout: a flyout that is only riding out its 0.3 s must not
+    // stamp itself, or it would never run out
+    if open && (trigger || held) {
         ui.data_mut(|d| d.insert_temp(stamp_key, now));
     }
     ui.data_mut(|d| d.insert_temp(flyout_id.with("open"), open));
+    if open && !held {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
     if open {
         let panel = egui::Area::new(flyout_id).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).fade_in(false).interactable(true).show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            super::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_min_width(content_w + 16.0);
                 ui.set_max_width(content_w + 16.0);
                 // the control list: an action and the input that does it (the default gesture in
@@ -618,7 +690,7 @@ pub fn hover_flyout(
                             "sequenceConflict".to_owned(),
                         )))
                     {
-                        let conflicts = conflicting_commands_for(app, profile.command, warn_slot, warn_text);
+                        let conflicts = conflicting_commands_among(&flat, profile.command, warn_slot, warn_text);
                         if !conflicts.is_empty() {
                             let center = warn_rect.right() + if second && warn_slot == slot { 6.0 } else { 8.0 };
                             let warning =
@@ -842,7 +914,8 @@ fn set_slider_binding_for(app: &mut FilmcraftApp, profile: SliderControlProfile,
     let result = if value.is_empty() || value == "Unbound" {
         app.session.shortcuts.clear(command, None, None).map(|_| ())
     } else if filmcraft_engine::shortcuts::Chord::parse(value).is_err() {
-        app.session.shortcuts.set_gesture(command, value)
+        // the registered command, so a script assigns the same gesture the Controls editor does
+        app.session.execute("shortcuts.setGesture", serde_json::json!({"command": command, "gesture": value})).map(|_| ()).map_err(|error| error.to_string())
     } else {
         app.session.shortcuts.set(command, value, None, false, true).map(|_| ())
     };
@@ -854,8 +927,8 @@ fn set_slider_binding_for(app: &mut FilmcraftApp, profile: SliderControlProfile,
 
 pub fn reset_slider_binding_for(app: &mut FilmcraftApp, profile: SliderControlProfile, slot: usize) {
     let Some((command, _)) = (profile.command)(slot) else { return };
-    if let Err(error) = app.session.shortcuts.reset_command_to_default(command) {
-        app.ui.status = error;
+    if let Err(error) = app.session.execute("shortcuts.resetCommandToDefault", serde_json::json!({"command": command})) {
+        app.ui.status = error.to_string();
     }
     refresh_slider_binding_for(app, profile, slot);
 }
@@ -1580,7 +1653,9 @@ mod slider_clipboard_shortcut_tests {
             ..Default::default()
         };
 
-        let mut output = ctx.run_ui(input, |ui| super::zoom_bar::zoom_scrollbar(&mut app, ui, bar, bar.width(), &sequence, 1.0 / 24.0, &tokens));
+        let mut output = ctx.run_ui(input, |ui| {
+            super::zoom_bar::zoom_scrollbar(&mut app, ui, bar, bar.width(), Some(&sequence), sequence.duration().seconds(), 1.0 / 24.0, &tokens)
+        });
         output.textures_delta.clear();
         assert!(!ctx.data(|data| data.get_temp::<bool>(super::zoom_bar::zoombar_popup_open_key())).unwrap_or(false));
     }
@@ -1714,7 +1789,9 @@ mod slider_clipboard_shortcut_tests {
             ..Default::default()
         };
         app.auto.begin_frame();
-        let mut output = ctx.run_ui(open, |ui| super::zoom_bar::zoom_scrollbar(&mut app, ui, bar, bar.width(), &sequence, 1.0 / 24.0, &tokens));
+        let mut output = ctx.run_ui(open, |ui| {
+            super::zoom_bar::zoom_scrollbar(&mut app, ui, bar, bar.width(), Some(&sequence), sequence.duration().seconds(), 1.0 / 24.0, &tokens)
+        });
         output.textures_delta.clear();
         assert!(
             ctx.data(|data| data.get_temp::<bool>(super::zoom_bar::zoombar_popup_open_key())).unwrap_or(false),

@@ -21,6 +21,8 @@ pub(crate) enum RowContent {
     Group { effect: usize },
     /// The button opening an effect's custom editor.
     CustomSetup { effect: usize },
+    /// A row of the Tracker effect's buttons.
+    Tracker { effect: usize, row: u8 },
     /// The mask creation tools for an effect.
     MaskTools { effect: usize },
     /// A mask's group row.
@@ -85,7 +87,15 @@ pub(crate) fn effect_rows(app: &mut FilmcraftApp, b: &mut RowsBuild, clip: ClipI
             b.content.push(content);
             b.lanes.push(LaneKeys::default());
         }
-        for pd in &def.params {
+        if e.effect == filmcraft_project::effect::TRACKER {
+            for (row, label) in (0..).zip(crate::panels::tracker::row_labels()) {
+                let content = RowContent::Tracker { effect: idx, row };
+                b.infos.push(PropertyRowInfo::new(row_key(clip, &content), RowKind::Plain, label.to_owned()).depth(1));
+                b.content.push(content);
+                b.lanes.push(LaneKeys::default());
+            }
+        }
+        for pd in def.params.iter().filter(|pd| crate::panels::tracker::shows(e, pd.id)) {
             param_row(app, b, ParamAt { clip, it, idx, e, mask: None, pd }, mt);
         }
         if crate::panels::masks::maskable(e) {
@@ -156,33 +166,43 @@ pub(crate) fn custom_setup_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: 
 }
 
 /// Shows the menu requested for an effect group in the collection.
-pub(crate) fn effect_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, it: &TrackItem, out: &PropertyRowsOutput, build: &RowsBuild) {
+pub(crate) fn effect_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, it: &TrackItem, out: &PropertyRowsOutput, build: &RowsBuild) -> bool {
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
     use craft::ui::menu::{Menu, MenuItem};
 
-    let Some(request) = &out.items.menu else { return };
-    let Some(pos) = build.infos.iter().position(|row| row.key == request.key) else { return };
-    let Some(content) = build.content.get(pos) else { return };
+    let Some(request) = &out.items.menu else { return false };
+    let Some(pos) = build.infos.iter().position(|row| row.key == request.key) else { return false };
+    let Some(content) = build.content.get(pos) else { return false };
     if let RowContent::MaskGroup { effect, mask } = content {
         let mut remove = false;
         Menu::context(tl!("Mask"), &out.items.response).show(ui, |ui, _| {
+            if super::menu_top_rows(app, ui) {
+                ui.separator();
+            }
             remove = MenuItem::new(tl!("Delete Mask")).show(ui).ran;
+            ui.separator();
+            super::menu_bottom_rows(app, ui);
         });
         if remove && let Err(err) = app.session.execute("masks.remove", json!({"clip": clip.0, "effect": effect, "mask": mask})) {
             app.ui.status = err.to_string();
         }
-        return;
+        return true;
     }
-    let RowContent::Group { effect: idx } = content else { return };
-    let Some(effect) = it.effects.get(*idx) else { return };
-    let Some(def) = effect.def() else { return };
+    let RowContent::Group { effect: idx } = content else { return false };
+    let Some(effect) = it.effects.get(*idx) else { return false };
+    let Some(def) = effect.def() else { return false };
     let mut save = false;
     let mut clear = false;
     Menu::context(crate::i18n::t(def.name).to_owned(), &out.items.response).show(ui, |ui, _| {
+        if super::menu_top_rows(app, ui) {
+            ui.separator();
+        }
         save = MenuItem::new(tl!("Save Preset…")).automation_key(format!("effectControls.effect.{}.savePreset", effect.effect)).show(ui).ran;
         if !def.intrinsic {
             clear = MenuItem::new(tl!("Clear")).show(ui).ran;
         }
+        ui.separator();
+        super::menu_bottom_rows(app, ui);
     });
     if save {
         crate::panels::presets::open_save(app, ui.ctx(), clip.0, vec![*idx], def.name);
@@ -190,11 +210,21 @@ pub(crate) fn effect_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipI
     if clear && let Err(err) = app.session.execute("effects.remove", json!({"clip": clip.0, "index": idx})) {
         app.ui.status = err.to_string();
     }
+    true
 }
 
-/// Runs the row events of `out` (twirl, gate, stopwatch, navigator, reset) on `clip`.
-pub(crate) fn handle_events(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, it: &TrackItem, out: &PropertyRowsOutput, build: &RowsBuild) {
-    effect_menu(app, ui, clip, it, out, build);
+/// Runs the row events of `out` (twirl, gate, stopwatch, navigator, reset) on `clip`; `menus` lets a row's own menu
+/// open. Whether a row's own menu was shown.
+pub(crate) fn handle_events(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    it: &TrackItem,
+    out: &PropertyRowsOutput,
+    build: &RowsBuild,
+    menus: bool,
+) -> bool {
+    let row_menu = menus && effect_menu(app, ui, clip, it, out, build);
     let mt = super::effect_time_now(it, app.session.playhead());
     for event in &out.items.events {
         let CollectionEvent::Item(key, event) = event else { continue };
@@ -274,4 +304,5 @@ pub(crate) fn handle_events(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: Cli
             app.ui.status = err.to_string();
         }
     }
+    row_menu
 }

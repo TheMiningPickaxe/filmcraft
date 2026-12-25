@@ -82,7 +82,7 @@ fn the_bottom_edge_of_the_last_audio_track_resizes_the_audio_tracks_from_either_
 }
 
 #[test]
-fn track_slider_edge_circles_keep_the_normal_arrow_when_hovered_or_clicked() {
+fn track_slider_edge_circles_show_the_pointing_hand_when_hovered_or_clicked() {
     let mut failures = Vec::new();
     for (slider, edge) in [("video", "topCircle"), ("video", "bottomCircle"), ("audio", "topCircle"), ("audio", "bottomCircle")] {
         let mut d = Driver::demo();
@@ -90,14 +90,14 @@ fn track_slider_edge_circles_keep_the_normal_arrow_when_hovered_or_clicked() {
         let point = rect_of(&mut d, &id).center();
         d.pointer_event(egui::Event::PointerMoved(point));
         let hovered = d.harness.output().platform_output.cursor_icon;
-        if hovered != egui::CursorIcon::Default {
-            failures.push(format!("hover {id}: requested {hovered:?}, expected the normal arrow"));
+        if hovered != egui::CursorIcon::PointingHand {
+            failures.push(format!("hover {id}: requested {hovered:?}, expected the pointing hand"));
         }
 
         d.pointer_event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
         let pressed = d.harness.output().platform_output.cursor_icon;
-        if pressed != egui::CursorIcon::Default {
-            failures.push(format!("click {id}: requested {pressed:?}, expected the normal arrow"));
+        if pressed != egui::CursorIcon::PointingHand {
+            failures.push(format!("click {id}: requested {pressed:?}, expected the pointing hand"));
         }
         d.pointer_event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     }

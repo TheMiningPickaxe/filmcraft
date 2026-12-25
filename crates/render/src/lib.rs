@@ -28,6 +28,7 @@ pub mod mixer;
 pub mod multicam;
 pub mod offline;
 pub mod plan;
+pub mod point_track;
 pub mod preview;
 pub mod remix;
 pub mod scene;

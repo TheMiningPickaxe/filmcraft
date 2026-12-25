@@ -33,11 +33,19 @@ impl FilmcraftApp {
         if self.session.active_sequence().is_none() {
             return;
         }
+        // with the Work Area Bar shown, playing from its end (or outside it) starts again at its start
+        if speed > 0.0
+            && let Some(area) = self.work_area()
+            && (self.session.playhead() < area.start || self.session.playhead() >= area.end() - self.session.sequence_rate().frame_duration())
+        {
+            self.session.set_playhead_from_playback(area.start);
+        }
         // restart from the end → from the start (Settings ▸ Timeline ▸ "At playback end, return to
         // beginning when restarting playback")
         let dur = self.session.active_sequence().map(|q| q.duration()).unwrap_or_default();
         // (not while a voice-over take starts: it was put exactly where the take must begin, e.g. on empty timeline past the end)
         if speed > 0.0
+            && self.work_area().is_none()
             && self.session.prefs.timeline.return_to_beginning
             && !self.session.voiceover.recording()
             && self.session.playhead() >= dur - self.session.sequence_rate().frame_duration()
@@ -235,8 +243,31 @@ impl FilmcraftApp {
     pub(crate) fn shown_playhead(&self) -> Tick {
         match self.playback.smooth_playhead {
             Some((t, _)) if self.playback.playing => t,
-            _ => self.session.playhead(),
+            _ => self.session.precise_playhead(),
         }
+    }
+
+    /// Where the active sequence's timecode starts (Start Time): added to times as the Timeline and Program show them.
+    pub(crate) fn start_offset(&self) -> Tick {
+        let Some(item) = self.session.state.active_sequence else { return Tick::ZERO };
+        self.session.sequence_rate().tick_of(self.session.start_frame(item))
+    }
+
+    /// How the Timeline and its timers write time: the sequence's own display, or milliseconds or audio samples while
+    /// the Timeline counts in those.
+    pub(crate) fn time_format(&self, seq: &filmcraft_project::Sequence) -> craft::timeline::TimeFormat {
+        use filmcraft_project::TimeUnits;
+        let s = &seq.settings;
+        let units = self.session.state.timeline_ui.time_units;
+        let display = match units {
+            TimeUnits::Frames => s.display,
+            TimeUnits::Milliseconds => filmcraft_time::TimeDisplay::Timecode,
+            TimeUnits::AudioSamples => filmcraft_time::TimeDisplay::AudioSamples,
+        };
+        let format = craft::timeline::TimeFormat::timecode(units.rate(s.frame_rate, s.sample_rate))
+            .drop_frame(units == TimeUnits::Frames && s.drop_frame)
+            .display(display);
+        craft::timeline::TimeFormat { sample_rate: craft::timeline::SampleRate::new(s.sample_rate), ..format }
     }
 
     /// The drawn playhead for a playback clock at `clock`: the last drawn one moved on by the wall
@@ -347,16 +378,19 @@ impl FilmcraftApp {
         let dur = seq.map(|q| q.duration()).unwrap_or_default();
         let exporting = self.ui.mode == state::Mode::Export;
         let looping = self.playback.looping && !exporting;
+        // the Work Area Bar, while shown, is all that plays
+        let area = self.work_area().filter(|_| !exporting);
         let (lo, hi) = if exporting {
             panels::export_mode::preview_bounds(self)
                 .map(|(first, last)| (rate.tick_of(first), rate.tick_of(last.saturating_add(1))))
                 .unwrap_or((Tick::ZERO, dur))
         } else if looping {
-            (seq.and_then(|q| q.mark_in).unwrap_or(Tick::ZERO), marked_end(seq.and_then(|q| q.mark_out), rate).unwrap_or(dur))
+            let (from, to) = (seq.and_then(|q| q.mark_in).unwrap_or(Tick::ZERO), marked_end(seq.and_then(|q| q.mark_out), rate).unwrap_or(dur));
+            area.map_or((from, to), |a| (from.max(a.start), to.min(a.end())))
         } else {
-            (Tick::ZERO, dur)
+            area.map_or((Tick::ZERO, dur), |a| (a.start, a.end()))
         };
-        let reverse_end = if exporting { lo } else { Tick::ZERO };
+        let reverse_end = if exporting { lo } else { area.map_or(Tick::ZERO, |a| a.start) };
         if let Some(end) = self.playback.stop_at.filter(|e| !exporting && t >= *e && self.playback.speed > 0.0 && !looping) {
             let rest = self.playback.rest_at;
             self.session.set_playhead(rest.unwrap_or(end));
@@ -379,6 +413,11 @@ impl FilmcraftApp {
             self.playback.smooth_playhead = Some((self.smooth_playhead(t, now), now));
         }
         ctx.request_repaint();
+    }
+
+    /// The Work Area Bar's span while it is shown; none during a voice-over take, which records where it was put.
+    fn work_area(&self) -> Option<filmcraft_time::TimeRange> {
+        self.session.active_sequence().and_then(|q| q.work_area).filter(|_| !self.session.voiceover.recording())
     }
 
     /// Tag a playback stop so the next Timeline draw can reveal it without dirtying the view.

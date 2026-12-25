@@ -178,7 +178,6 @@ pub(crate) fn set_meter_input_only(app: &mut FilmcraftApp, params: &Value) -> Re
 
 pub(crate) fn track_mixer(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     use craft::audio::ui::mixer::StripRow;
-    use craft::behavior::IconId;
     use craft::ui::buttons::IconButton;
     use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Trigger};
     use craft::ui::controls::disclosure::Disclosure;
@@ -210,7 +209,9 @@ pub(crate) fn track_mixer(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                         .label("Show/Hide Effects and Sends")
                         .automation_key("mixer.showEffects")
                         .show(ui);
-                    let opener = IconButton::new(IconId::new("menu")).label("Audio Track Mixer menu").automation_key("mixer.menu").show(ui);
+                    let mark = crate::menu_mark::icon(craft::ui::runtime::env::Env::of(ui).tokens.size.icon.md, ui.ctx().pixels_per_point());
+                    let button = IconButton::new(mark).glyphs(craft::ui::style::GlyphRole::Tool);
+                    let opener = button.label("Audio Track Mixer menu").automation_key("mixer.menu").show(ui);
                     Menu::new("Audio Track Mixer menu").opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
                         MenuItem::command("mixer.showHideTracks").automation_key("mixer.menu.showHide").show(ui);
                         MenuItem::command("mixer.meterInputOnly").automation_key("mixer.menu.meterInputOnly").show(ui);

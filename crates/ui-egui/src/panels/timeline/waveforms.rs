@@ -68,13 +68,19 @@ impl<K: Clone + Eq + std::hash::Hash + Send + 'static, R: Send + 'static> Lane<K
 /// One cached peak list with the largest peak in it, found once when the list arrives: scanning the whole list per clip
 /// per frame cost more than drawing.
 pub(super) struct Peaks {
+    /// The first channel's peaks, and the second's when the sound has one (drawn apart with Rectified Audio Waveforms
+    /// off).
     list: Arc<Vec<(f32, f32)>>,
+    second: Option<Vec<(f32, f32)>>,
     max: f32,
 }
 
-/// What a peak job made. `from` is the content key of a nested sequence's sound the list was mixed from.
+/// The peaks of the first channel, and of the second when there is one.
+type Channels = (Vec<(f32, f32)>, Option<Vec<(f32, f32)>>);
+
+/// What a peak job made. `from` is the content key of a nested sequence's sound the lists were mixed from.
 struct Made {
-    list: Vec<(f32, f32)>,
+    lists: Channels,
     from: Option<u64>,
 }
 
@@ -143,7 +149,7 @@ impl PeakCache {
         let wake = ctx.map(Repaint::of);
         queue.submit(key, Priority::VISIBLE, move |_| {
             let _wake = wake;
-            Some(Made { list: source_peaks(&*src, stream, dur), from: None })
+            Some(Made { lists: source_channel_peaks(&*src, stream, dur), from: None })
         });
         None
     }
@@ -180,11 +186,10 @@ impl PeakCache {
             let seq = project.sequence(item)?;
             let sr = seq.settings.sample_rate.max(1);
             let samples = seq.duration().to_units_floor(i64::from(sr)).max(0);
-            let list = grid_peaks(sr, samples, |start, n| {
-                let buf = filmcraft_render::audio::mix_sequence(&project, seq, start, n, &provider);
-                buf.channels.into_iter().next()
-            })?;
-            Some(Made { list, from: Some(content) })
+            let mix = |start, n| filmcraft_render::audio::mix_sequence(&project, seq, start, n, &provider).channels.into_iter();
+            let first = grid_peaks(sr, samples, |start, n| mix(start, n).next())?;
+            let second = grid_peaks(sr, samples, |start, n| mix(start, n).nth(1));
+            Some(Made { lists: (first, second), from: Some(content) })
         });
         have
     }
@@ -205,17 +210,19 @@ pub(super) fn pump_peaks(app: &mut FilmcraftApp, ctx: &egui::Context) {
 /// Puts a finished peak job's list on show.
 fn take(shown: &mut HashMap<PeakKey, Peaks>, made_from: &mut HashMap<ItemId, u64>, key: PeakKey, made: Option<Made>) {
     let Some(made) = made else { return };
-    let max = made.list.iter().fold(0f32, |m, (a, b)| m.max(a.abs()).max(b.abs()));
-    shown.insert(key, Peaks { list: Arc::new(made.list), max });
+    let (first, second) = made.lists;
+    let max = first.iter().chain(second.iter().flatten()).fold(0f32, |m, (a, b)| m.max(a.abs()).max(b.abs()));
+    shown.insert(key, Peaks { list: Arc::new(first), second, max });
     if let Some(from) = made.from {
         made_from.insert(key.0, from);
     }
 }
 
 /// Paints the waveform of `it` in the picture of `face`, inside `visible`: the lower part of the clip under the name
-/// band, rectified, one column a point. As in Premiere it shows the clip's Volume. `dynamic` is View ▸ Dynamic Audio
-/// Waveforms: a logarithmic scale (−48 dB to 0, 0 dB full) instead of the linear one.
-pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, it: &TrackItem, peaks: &Peaks, dynamic: bool) {
+/// band, one column a point. Rectified, the first channel stands on the bottom edge; not `rectified`, each channel has
+/// its own half, swinging about the half's middle, left over right. As in Premiere it shows the clip's Volume.
+/// `dynamic` is View ▸ Dynamic Audio Waveforms: a logarithmic scale (−48 dB to 0, 0 dB full) instead of the linear one.
+pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, it: &TrackItem, peaks: &Peaks, dynamic: bool, rectified: bool) {
     const SAMPLES_PER_PEAK: f64 = 256.0;
     const SAMPLE_RATE: f64 = 48_000.0;
     let body = face.picture;
@@ -227,6 +234,23 @@ pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, i
     let fill = face.fill.0;
     let col = Color32::from_rgb(fill.r() / 2, fill.g() / 2, fill.b() / 2);
     let gain = waveform_display_gain(peaks.max, it.gain_db);
+    // the share of the room a level takes
+    let level = |m: f32| {
+        if dynamic {
+            let db = 20.0 * (m * gain).max(1e-5).log10();
+            ((db + 48.0) / 48.0).clamp(0.0, 1.0)
+        } else {
+            (m * gain).clamp(0.0, 1.0)
+        }
+    };
+    // each channel drawn apart, with the room it stands in and its label
+    let halves = match peaks.second.as_ref().filter(|_| !rectified) {
+        Some(second) => {
+            let (top, bottom) = area.split_top_bottom_at_y(area.center().y);
+            vec![(&*peaks.list, top, "L"), (second, bottom, "R")]
+        }
+        None => vec![(&*peaks.list, area, "1")],
+    };
     let mut mesh = egui::Mesh::default();
     let dur_px = body.width().max(1.0);
     for x in (shown.min.x.floor() as i32)..(shown.max.x.ceil() as i32) {
@@ -236,27 +260,33 @@ pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, i
         let t1 = it.start + Tick((it.duration.0 as f64 * f1 as f64) as i64);
         let s0 = (it.source_time_at(t0).seconds() * SAMPLE_RATE / SAMPLES_PER_PEAK) as usize;
         let s1 = ((it.source_time_at(t1).seconds() * SAMPLE_RATE / SAMPLES_PER_PEAK) as usize).max(s0 + 1);
-        let mut m = 0f32;
-        for (a, b) in peaks.list.iter().skip(s0).take(s1 - s0) {
-            m = m.max(a.abs()).max(b.abs());
-        }
-        m *= crate::panels::timeline_volume::gain_at(it, t0);
-        let h = if dynamic {
-            let db = 20.0 * (m * gain).max(1e-5).log10();
-            ((db + 48.0) / 48.0).clamp(0.0, 1.0) * area.height()
-        } else {
-            (m * gain).clamp(0.0, 1.0) * area.height()
-        };
-        if h > 0.3 {
-            mesh.add_colored_rect(Rect::from_min_max(pos2(x as f32, area.max.y - h), pos2(x as f32 + 1.0, area.max.y)), col);
+        let volume = crate::panels::timeline_volume::gain_at(it, t0);
+        for &(list, room, _) in &halves {
+            let (mut low, mut high) = (0f32, 0f32);
+            for &(a, b) in list.iter().skip(s0).take(s1 - s0) {
+                low = low.min(a).min(b);
+                high = high.max(a).max(b);
+            }
+            let (from, to) = if rectified {
+                let h = level(high.max(-low) * volume) * room.height();
+                (room.max.y - h, room.max.y)
+            } else {
+                let half = room.height() * 0.5;
+                (room.center().y - level(high * volume) * half, room.center().y + level(-low * volume) * half)
+            };
+            if to - from > 0.3 {
+                mesh.add_colored_rect(Rect::from_min_max(pos2(x as f32, from), pos2(x as f32 + 1.0, to)), col);
+            }
         }
     }
     cx.data_shapes([Shape::from(mesh)]);
-    // channel label box
-    let cb = Rect::from_min_size(pos2(body.min.x + 3.0, body.max.y - 11.0), vec2(8.0, 9.0));
+    // channel label boxes
     if body.width() > 30.0 {
-        cx.data_shapes([Shape::rect_filled(cb, 1.0, Color32::from_black_alpha(160))]);
-        cx.painter.text(cb.center(), Align2::CENTER_CENTER, "1", FontId::proportional(7.5), cx.ink());
+        for (_, room, label) in halves {
+            let cb = Rect::from_min_size(pos2(body.min.x + 3.0, room.max.y - 10.0), vec2(8.0, 9.0));
+            cx.data_shapes([Shape::rect_filled(cb, 1.0, Color32::from_black_alpha(160))]);
+            cx.painter.text(cb.center(), Align2::CENTER_CENTER, label, FontId::proportional(7.5), cx.ink());
+        }
     }
 }
 
@@ -318,29 +348,38 @@ fn grid_peaks(sr: u32, samples: i64, mut read: impl FnMut(i64, usize) -> Option<
     Some(out)
 }
 
-/// Min/max peaks (one per 256 samples at 48 kHz) of audio stream `stream` of `src`, `dur` long.
+/// Min/max peaks (one per 256 samples at 48 kHz) of the first channel of audio stream `stream` of `src`, `dur` long.
+#[cfg(test)]
 pub(super) fn source_peaks(src: &dyn filmcraft_media::MediaSource, stream: usize, dur: Tick) -> Vec<(f32, f32)> {
+    source_channel_peaks(src, stream, dur).0
+}
+
+/// The peaks of the first two channels of audio stream `stream` of `src`, `dur` long.
+fn source_channel_peaks(src: &dyn filmcraft_media::MediaSource, stream: usize, dur: Tick) -> Channels {
     let sr = 48_000u32;
     // clamp in i64 before narrowing, and saturate so the limit itself fits a 32-bit usize
     let total = dur.to_units_floor(sr as i64).max(0).min(MAX_PEAKS.saturating_mul(256) as i64) as usize;
-    let mut out = Vec::with_capacity((total / 256 + 1).min(INITIAL_PEAKS));
+    let mut first = Vec::with_capacity((total / 256 + 1).min(INITIAL_PEAKS));
+    let mut second = Vec::new();
+    let peaks_of = |out: &mut Vec<(f32, f32)>, samples: &[f32]| {
+        out.extend(samples.chunks(256).map(|c| c.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)))));
+    };
     let chunk = 48_000 * 4;
     let mut s = 0usize;
     while s < total {
         let n = chunk.min(total - s);
         match src.audio_stream(stream, s as i64, n, sr) {
             Ok(buf) => {
-                let ch = buf.channels.first().cloned().unwrap_or_default();
-                for c in ch.chunks(256) {
-                    let (lo, hi) = c.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
-                    out.push((lo, hi));
+                peaks_of(&mut first, buf.channels.first().map_or(&[], Vec::as_slice));
+                if let Some(channel) = buf.channels.get(1) {
+                    peaks_of(&mut second, channel);
                 }
             }
             Err(_) => break,
         }
         s += n;
     }
-    out
+    (first, (!second.is_empty()).then_some(second))
 }
 
 /// Waveform peaks of audio stream `stream` of `item` (a clip's `audio_stream`), submitting the job that makes them when
@@ -422,7 +461,7 @@ mod tests {
         {
             let queue = cache.lane.ready(&ctx).expect("a queue on the context's host");
             for key in [old, other] {
-                queue.submit(key, Priority::VISIBLE, |_| Some(Made { list: vec![(-0.5, 0.5)], from: None }));
+                queue.submit(key, Priority::VISIBLE, |_| Some(Made { lists: (vec![(-0.5, 0.5)], None), from: None }));
             }
         }
         cache.forget(old.0);

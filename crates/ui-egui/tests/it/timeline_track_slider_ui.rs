@@ -150,15 +150,22 @@ fn track_slider_shift_drag_uses_the_timeline_speed_setting() {
 }
 
 #[test]
-fn a_clipped_track_header_edge_keeps_its_track_height_drag() {
+fn dragging_a_track_line_resizes_only_its_own_track() {
     let mut d = Driver::demo();
-    let (video_before, audio_before) = d.heights();
-
-    d.drag("timeline.track.V1.resize", 0.5, -12.0);
-
-    let (video_after, audio_after) = d.heights();
-    assert!(video_after > video_before + 1.0, "header edge resizes video tracks: {video_before} -> {video_after}");
-    assert_eq!(audio_after, audio_before, "a video header drag leaves audio height unchanged");
+    let settings = d.heights();
+    let heights = |d: &mut Driver| d.app().tl.rows.iter().map(|row| (row.track.0, row.rect.height())).collect::<std::collections::BTreeMap<_, _>>();
+    let before = heights(&mut d);
+    // the line under the top video track is the top edge of the second one
+    let mut video: Vec<_> = d.app().tl.rows.iter().filter(|row| row.kind == craft::timeline::TrackKind::Video).map(|row| (row.track.0, row.rect)).collect();
+    video.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+    let (track, rect) = video[1];
+    let line = egui::pos2(rect.min.x + 30.0, rect.min.y);
+    d.ok("ui.drag", json!({"from": {"x": line.x, "y": line.y}, "to": {"x": line.x, "y": line.y - 20.0}}));
+    d.frames(3);
+    let after = heights(&mut d);
+    assert!(after[&track] > before[&track] + 10.0, "the track under the dragged line grows: {before:?} -> {after:?}");
+    assert!(after.iter().all(|(id, height)| *id == track || (height - before[id]).abs() < 0.5), "no other track changes: {before:?} -> {after:?}");
+    assert_eq!(d.heights(), settings, "the track sliders' heights stay");
 }
 
 #[test]
@@ -180,32 +187,6 @@ fn dragging_the_track_slider_from_above_the_thumb_scrolls_instead_of_resizing() 
     let view = &d.app().ui.timeline;
     assert_eq!(view.video_track_h, height_before, "a drag originating outside the thumb must not resize tracks");
     assert!((view.v_scroll - scroll_before).abs() > 1.0, "the outside-thumb drag scrolls the view");
-}
-
-#[test]
-fn the_outer_top_video_header_edge_keeps_its_track_height_drag() {
-    let mut d = Driver::demo();
-    let (top_video, _) = d.labels();
-    let (video_before, audio_before) = d.heights();
-
-    d.drag(&format!("timeline.track.{top_video}.resizeTop"), 0.5, -12.0);
-
-    let (video_after, audio_after) = d.heights();
-    assert!(video_after > video_before + 1.0, "the outer top edge resizes video tracks: {video_before} -> {video_after}");
-    assert_eq!(audio_after, audio_before, "resizing the video pane leaves audio height unchanged");
-}
-
-#[test]
-fn the_outer_bottom_audio_header_edge_keeps_its_track_height_drag() {
-    let mut d = Driver::demo();
-    let (_, last_audio) = d.labels();
-    let (video_before, audio_before) = d.heights();
-
-    d.drag(&format!("timeline.track.{last_audio}.resize"), 0.5, 12.0);
-
-    let (video_after, audio_after) = d.heights();
-    assert!(audio_after > audio_before + 1.0, "the outer bottom edge resizes audio tracks: {audio_before} -> {audio_after}");
-    assert_eq!(video_after, video_before, "resizing the audio pane leaves video height unchanged");
 }
 
 /// Every shape drawn this frame, flattened.
@@ -1298,4 +1279,263 @@ fn playhead_head_is_short_and_sits_on_the_ruler_tick_row() {
         head.min.y,
         ruler.max.y - 14.0
     );
+}
+
+#[test]
+fn shift_scroll_changes_only_the_track_height_under_the_pointer() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"timeline": {"videoTrackHeight": 100.0, "audioTrackHeight": 100.0}}));
+    d.frames(3);
+    let shift = json!({"shift": true});
+    assert_eq!(d.app().session.shortcuts.primary("timeline.adjustTrackHeight").as_deref(), Some("Shift+Scroll"));
+    assert!(
+        d.app().session.state.timeline_ui.timeline_control_bindings[0].is_empty(),
+        "the app default must work without manually populating legacy slider settings"
+    );
+    let (video_before, audio_before) = d.heights();
+    let (scroll_before, pps_before) = (d.app().ui.timeline.target_scroll, d.app().ui.timeline.target_pps);
+    d.ok("ui.scroll", json!({"id": "timeline.tracks", "fx": 0.5, "fy": 0.2, "dy": 120.0, "modifiers": shift.clone()}));
+    d.frames(3);
+    let (video_after, audio_after) = d.heights();
+    assert!(video_after < video_before, "Shift+Scroll over the video tracks changes only video height: {video_before} -> {video_after}");
+    assert_eq!(audio_after, audio_before, "video height adjustment leaves audio height unchanged");
+    assert_eq!(d.app().ui.timeline.target_scroll, scroll_before, "adjusting track height does not pan the timeline horizontally");
+    assert_eq!(d.app().ui.timeline.target_pps, pps_before, "adjusting track height does not zoom the timeline horizontally");
+
+    d.ok("ui.scroll", json!({"id": "timeline.tracks", "fx": 0.5, "fy": 0.8, "dx": 120.0, "dy": 0.0, "modifiers": shift}));
+    d.frames(3);
+    let (video_final, audio_final) = d.heights();
+    assert_eq!(video_final, video_after, "audio height adjustment leaves video height unchanged");
+    assert!(audio_final < audio_after, "Shift+horizontal-wheel over the audio tracks still adjusts vertical track height: {audio_after} -> {audio_final}");
+    assert_eq!(d.app().ui.timeline.target_scroll, scroll_before, "adjusting audio height does not pan the timeline horizontally");
+    assert_eq!(d.app().ui.timeline.target_pps, pps_before, "adjusting audio height does not zoom the timeline horizontally");
+}
+
+#[test]
+fn track_slider_edges_keep_the_runtime_pointer_cursor() {
+    for (slider, edge) in [("video", "topCircle"), ("video", "bottomCircle"), ("audio", "topCircle"), ("audio", "bottomCircle")] {
+        let mut d = Driver::demo();
+        let handle = rect_of(&mut d, &format!("timeline.trackSlider.{slider}.{edge}"));
+        d.pointer_event(egui::Event::PointerMoved(handle.center()));
+        assert_eq!(d.harness.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand, "{slider} {edge} requests a pointer cursor");
+        assert_eq!(
+            craft_ui::runtime::cursor::current(&d.harness.ctx),
+            Some(craft_behavior::Cursor::System(craft_behavior::CursorIcon::PointingHand)),
+            "{slider} {edge} wins the runtime cursor arbitration"
+        );
+    }
+}
+
+/// How far the topmost shown video row is cut at the top of its pane: nothing when the pane's edge lies on a row edge.
+fn video_top_cut(d: &Driver) -> f32 {
+    let row = d
+        .app()
+        .tl
+        .rows
+        .iter()
+        .filter(|row| row.kind == craft::timeline::TrackKind::Video && row.visible.height() > 0.0)
+        .min_by(|a, b| a.visible.min.y.total_cmp(&b.visible.min.y))
+        .expect("a video row is shown");
+    row.visible.min.y - row.rect.min.y
+}
+
+/// How far the bottommost shown audio row is cut at the foot of its pane.
+fn audio_bottom_cut(d: &Driver) -> f32 {
+    let row = d
+        .app()
+        .tl
+        .rows
+        .iter()
+        .filter(|row| row.kind == craft::timeline::TrackKind::Audio && row.visible.height() > 0.0)
+        .max_by(|a, b| a.visible.max.y.total_cmp(&b.visible.max.y))
+        .expect("an audio row is shown");
+    row.rect.max.y - row.visible.max.y
+}
+
+#[test]
+fn track_slider_snaps_land_on_row_edges_with_the_timer_minimized_or_hidden() {
+    for (timer, minimized, hidden) in [("full size", false, false), ("minimized", true, false), ("hidden", false, true)] {
+        for drag in [14.0_f32, 23.0, 37.0] {
+            let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 1400.0)));
+            d.add_many_tracks(8);
+            {
+                let app = d.harness.state_mut();
+                let settings = &mut app.session.state.timeline_ui;
+                settings.track_slider_decouple = true;
+                settings.track_slider_snap = true;
+                settings.track_slider_smooth = false;
+                settings.timer_minimized = minimized;
+                settings.timer_hidden = hidden;
+                app.ui.timeline.video_track_h = 100.0;
+                app.ui.timeline.audio_track_h = 100.0;
+                app.ui.timeline.v_scroll = 50.0;
+                app.ui.timeline.a_scroll = 50.0;
+            }
+            // the first pass reads where the readout stands; the next ones draw the Timeline with its room given back
+            d.frames(8);
+            // the outer edge of each side, moved a little inward: the edge it snaps to is a row edge of what is drawn
+            d.drag("timeline.trackSlider.video.topCircle", 0.5, drag);
+            let cut = video_top_cut(&d);
+            assert!(cut.abs() < 1.5, "timer {timer}: after a video snap the top row is cut by {cut} points (drag {drag})");
+            d.drag("timeline.trackSlider.audio.bottomCircle", 0.5, -drag);
+            // the audio outer detent leaves the row's own stroke (two points) below the pane
+            let cut = audio_bottom_cut(&d);
+            assert!(cut.abs() < 2.5, "timer {timer}: after an audio snap the last row is cut by {cut} points (drag {drag})");
+        }
+    }
+}
+
+/// The Timeline widget draws no row taller than this (four large thumbnails), whatever height the app asks for.
+const DRAWN_ROW_MOST: f32 = 192.0;
+
+/// Where the row edges of one side stand, from the black line outward, and last the end of the empty third of a row
+/// past the outermost track. Only the rows on screen are laid out, so the others are placed from the track heights,
+/// counted from one that is.
+fn row_edges(d: &Driver, video: bool) -> Vec<f32> {
+    let kind = if video { craft::timeline::TrackKind::Video } else { craft::timeline::TrackKind::Audio };
+    let app = d.app();
+    let seq = app.session.active_sequence().unwrap();
+    let tracks = if video { &seq.video_tracks } else { &seq.audio_tracks };
+    let base = if video { app.ui.timeline.video_track_h } else { app.ui.timeline.audio_track_h };
+    let outward = if video { -1.0 } else { 1.0 };
+    let sizes = crate::settings_menus_ui::track_sizes_of(&d.harness.ctx, d.app());
+    let heights: Vec<f32> = tracks
+        .iter()
+        .map(|track| {
+            app.session.state.timeline_ui.track_scales.get(&track.id.0).map_or(base, |scale| (base * scale).clamp(22.0_f32.min(base), 600.0_f32.max(base)))
+        })
+        // the widget draws no row shorter or taller than its own limits
+        .map(|height| height.clamp(sizes.least, sizes.most))
+        .collect();
+    let shown: Vec<(usize, egui::Rect)> = app
+        .tl
+        .rows
+        .iter()
+        .filter(|row| row.kind == kind)
+        .map(|row| (tracks.iter().position(|track| track.id.0 == row.track.0).expect("the row shows a track of the sequence"), row.rect))
+        .collect();
+    let near = |row: &egui::Rect| if video { row.max.y } else { row.min.y };
+    let (first, row) = *shown.first().expect("a row of this side is on screen");
+    let line = near(&row) - outward * heights[..first].iter().sum::<f32>();
+    let mut edges = vec![line];
+    for height in &heights {
+        edges.push(edges.last().copied().unwrap_or(line) + outward * height);
+    }
+    for (index, row) in &shown {
+        assert!((near(row) - edges[*index]).abs() < 0.05, "track {index} is not where the track heights put it: {} against {}", near(row), edges[*index]);
+    }
+    edges.push(edges.last().copied().unwrap_or(line) + outward * base / 3.0);
+    edges
+}
+
+/// The demo project with more tracks, Snap to Tracks on, and the tracks of `scales` (video?, track from the black
+/// line, times the others' height) made taller or shorter, as dragging their lines does. With `scrolled_out` the
+/// panes show their outermost tracks, so the edges by the black line have room to move.
+fn snap_demo(scales: &[(bool, usize, f32)], scrolled_out: bool) -> Driver {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 1400.0)));
+    d.add_many_tracks(4);
+    {
+        let app = d.harness.state_mut();
+        let seq = app.session.active_sequence().unwrap();
+        let scaled: Vec<(u64, f32)> =
+            scales.iter().map(|(video, index, scale)| (if *video { &seq.video_tracks } else { &seq.audio_tracks }[*index].id.0, *scale)).collect();
+        let settings = &mut app.session.state.timeline_ui;
+        settings.track_scales.extend(scaled);
+        settings.track_slider_decouple = true;
+        settings.track_slider_snap = true;
+        settings.track_slider_smooth = false;
+        app.ui.timeline.video_track_h = 50.0;
+        app.ui.timeline.audio_track_h = 50.0;
+    }
+    d.frames(6);
+    if scrolled_out {
+        d.harness.state_mut().ui.timeline.v_scroll = 100_000.0;
+        d.harness.state_mut().ui.timeline.a_scroll = 100_000.0;
+        d.frames(6);
+    }
+    d
+}
+
+/// Holds one end circle of a track slider, takes it from one end of its travel to the other, and reports for every
+/// frame the row edge nearest to the pane edge that end moves (counted from the black line) and how far from it the
+/// pane edge stands, and the height the other tracks had.
+fn sweep_snap(d: &mut Driver, video: bool, outer: bool) -> Vec<(usize, f32, f32)> {
+    // video rows grow upward: the outer end of its slider is the top one, and the other way round for audio
+    let circle = if video == outer { "topCircle" } else { "bottomCircle" };
+    let side = if video { "video" } else { "audio" };
+    let start = rect_of(d, &format!("timeline.trackSlider.{side}.{circle}")).center();
+    d.pointer_event(egui::Event::PointerMoved(start));
+    d.pointer_event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    let mut seen = Vec::new();
+    let travel = (-150..=150).chain((-150..150).rev()).map(|step| step as f32 * 2.0);
+    for dy in travel {
+        d.pointer_event(egui::Event::PointerMoved(start + egui::vec2(0.0, dy)));
+        d.frames(1);
+        let layout = d.app().tl.layout.as_ref().expect("the timeline is laid out");
+        let edge = match (video, outer) {
+            (true, true) => layout.content.min.y,
+            (true, false) => layout.split_y,
+            (false, false) => layout.audio_top,
+            (false, true) => layout.audio_bottom,
+        };
+        let nearest = row_edges(d, video).into_iter().enumerate().map(|(at, y)| (at, edge - y)).min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        let base = if video { d.app().ui.timeline.video_track_h } else { d.app().ui.timeline.audio_track_h };
+        seen.extend(nearest.map(|(at, off)| (at, off, base)));
+    }
+    let end = start + egui::vec2(0.0, -300.0);
+    d.pointer_event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    seen
+}
+
+#[test]
+fn track_slider_snaps_stay_exact_on_every_track_after_track_lines_were_dragged() {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.subsec_nanos() | 1);
+    let mut state = seed;
+    let mut random = move |below: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % below
+    };
+    // two different tracks of each side, among the four nearest the black line, each much shorter or much taller
+    let mut scales = Vec::new();
+    for video in [true, false] {
+        let first = random(4) as usize;
+        let second = (first + 1 + random(3) as usize) % 4;
+        for index in [first, second] {
+            let scale = if random(2) == 0 { 0.6 + random(20) as f32 / 100.0 } else { 1.3 + random(90) as f32 / 100.0 };
+            scales.push((video, index, scale));
+        }
+    }
+    for video in [true, false] {
+        for outer in [true, false] {
+            let side = format!("{} {}", if video { "video" } else { "audio" }, if outer { "outer" } else { "inner" });
+            // how exactly the same drag lands while every track has the same height
+            let even = sweep_snap(&mut snap_demo(&[], !outer), video, outer);
+            let mut places: Vec<f32> = Vec::new();
+            // (past the tallest row the widget draws, the slider says nothing about how exact it is)
+            for (_, off, _) in even.iter().filter(|(_, _, base)| *base <= DRAWN_ROW_MOST) {
+                if !places.iter().any(|place| (place - off).abs() < 0.05) {
+                    places.push(*off);
+                }
+            }
+            let uneven = sweep_snap(&mut snap_demo(&scales, !outer), video, outer);
+            let stray: Vec<_> = uneven.iter().filter(|(_, off, _)| !places.iter().any(|place| (place - off).abs() < 0.05)).collect();
+            assert!(
+                stray.is_empty(),
+                "seed {seed} {side}: with tracks {scales:?} dragged, {} of {} frames leave the pane edge off the row edges (even tracks stand {places:?} from them): {:?}",
+                stray.len(),
+                uneven.len(),
+                &stray[..stray.len().min(12)]
+            );
+            let reached = |sweep: &[(usize, f32, f32)]| sweep.iter().map(|(at, _, _)| *at).collect::<std::collections::BTreeSet<_>>();
+            let (even, uneven) = (reached(&even), reached(&uneven));
+            let (low, high) = (uneven.first().copied().unwrap_or(0), uneven.last().copied().unwrap_or(0));
+            assert!((low..=high).all(|at| uneven.contains(&at)), "seed {seed} {side}: a track is skipped: {uneven:?} with tracks {scales:?}");
+            assert!(
+                uneven.len() + 2 >= even.len(),
+                "seed {seed} {side}: the same drag reaches far fewer tracks: {uneven:?} against {even:?} with tracks {scales:?}"
+            );
+        }
+    }
 }

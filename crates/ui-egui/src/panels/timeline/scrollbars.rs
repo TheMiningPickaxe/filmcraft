@@ -4,7 +4,7 @@ use hot_number::{HotNumberOptions, hot_number_numeric};
 
 /// The colours and fonts the sliders draw with: FilmCraft's own dark and light panel palette.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Tokens {
+pub(crate) struct Tokens {
     pub panel_bg: Color32,
     pub accent: Color32,
     pub text: Color32,
@@ -21,7 +21,7 @@ pub(super) struct Tokens {
 }
 
 impl Tokens {
-    pub(super) fn for_dark(dark: bool) -> Self {
+    pub(crate) fn for_dark(dark: bool) -> Self {
         if dark {
             Self {
                 panel_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
@@ -57,24 +57,39 @@ impl Tokens {
         }
     }
 
-    pub(super) fn ui(size: f32) -> egui::FontId {
+    pub(crate) fn ui(size: f32) -> egui::FontId {
         egui::FontId::new(size, egui::FontFamily::Proportional)
     }
 }
 
 /// The height of the zoom bar's strip, as the old Timeline reserved it.
 pub(super) const SCROLLBAR_H: f32 = 17.0;
+/// What the strip grows by for the position indicator under a slider at the top.
+const TOP_INDICATOR_ROOM: f32 = 4.0;
+/// The room the position indicator takes on the bar's inner side; the strip is that much shorter without it.
+pub(super) const INDICATOR_ROOM: f32 = 2.0;
 
 mod calc;
 pub(super) mod geometry;
+mod host;
 mod hot_number;
 mod icon;
 mod minimap;
+mod overflow;
+mod rows;
 mod slider_controls;
+mod timer;
 mod track_sliders;
 mod zoom_bar;
+pub(crate) use host::set_extra_length;
+pub use host::{BarHost, BarSpec, HostSlots, HostView, bar_on_top, draw_host_bar, position_indicator_on};
+pub(in crate::panels::timeline) use rows::Rows;
 pub use slider_controls::*;
 pub(super) use slider_controls::{release_slider_cursor, slider_cursor_release_target};
+pub use timer::{
+    TimerHost, column_timer, compact_readout, large_timer_reach, set_timer_hidden, small_readout, timeline_shift, timeline_timer, timer_hidden, timer_menu,
+    timer_minimized, timer_settings,
+};
 pub use track_sliders::set_track_slider_hidden;
 pub(in crate::panels::timeline) use track_sliders::{
     TrackSliderLayout, animate_track_sliders, hidden_track_slider_settings_row, hidden_track_slider_unhide_row, reconcile_track_slider_settings,
@@ -102,7 +117,7 @@ pub(in crate::panels::timeline) fn draw_zoom_scrollbar(
     if app.session.state.timeline_ui.slider_minimap {
         minimap::zoom_scrollbar_with_minimap(app, ui, bar, view_w, seq, frame_seconds, tokens);
     } else {
-        zoom_bar::zoom_scrollbar(app, ui, bar, view_w, seq, frame_seconds, tokens);
+        zoom_bar::zoom_scrollbar(app, ui, bar, view_w, Some(seq), seq.duration().seconds(), frame_seconds, tokens);
     }
 }
 
@@ -167,7 +182,7 @@ const MIN_THUMB_W: f32 = 34.0;
 /// the same way, in both places. The popup only becomes scrollable when the window is too small
 /// to show it whole (the height cap is the screen's, so at a normal window size nothing changes).
 pub(super) fn zoombar_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
-    settings_menu(app, ui, "timeline-zoombar", zoombar_settings_rows);
+    settings_menu(app, ui, "timeline-zoombar", zoombar_settings_rows, f32::INFINITY);
 }
 
 fn zoombar_settings_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
@@ -176,8 +191,8 @@ fn zoombar_settings_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 
 /// Commit a deferred settings change even if its popup stopped drawing during the gesture.
 pub fn flush_pending_zoombar_view_change(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let key = egui::Id::unique("tl-zoombar-view-pending");
-    let document_key = egui::Id::unique("tl-zoombar-view-pending-document");
+    let key = host::id("tl-zoombar-view-pending");
+    let document_key = host::id("tl-zoombar-view-pending-document");
     let pending = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let belongs_to = ctx.data(|d| d.get_temp::<u64>(document_key));
     // A project opened while a drag was still pending is a different document: the change
@@ -200,13 +215,15 @@ pub fn flush_pending_zoombar_view_change(app: &mut FilmcraftApp, ctx: &egui::Con
 /// window big enough for the menu nothing changes and no scrollbar ever appears. When the menu
 /// DOES have to scroll it starts at its BOTTOM -- measured from the real content on the first
 /// frame of each opening, never from a guessed height (the rows grew past the old 560/480 pt
-/// guesses and the menu then started at the top on ordinary small windows).
-fn settings_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, menu: &str, rows: fn(&mut FilmcraftApp, &mut egui::Ui)) {
+/// guesses and the menu then started at the top on ordinary small windows). `tallest` is the most
+/// height the menu may take where its opener has less room than the screen.
+fn settings_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, menu: &str, rows: fn(&mut FilmcraftApp, &mut egui::Ui), tallest: f32) {
     // The scroll area is only as tall as the window space below the popup: a full screen of
     // `max_height` would put the menu's bottom past the window edge on a popup that opens low.
     let top = ui.available_rect_before_wrap().min.y;
     let screen = ui.ctx().content_rect();
-    let max_h = (screen.bottom() - top).min((screen.height() - 16.0).max(1.0)).max(1.0);
+    let room = if tallest.is_finite() { tallest } else { screen.bottom() - top };
+    let max_h = room.min((screen.height() - 16.0).max(1.0)).max(1.0);
     let r = Rect::from_min_max(pos2(ui.available_rect_before_wrap().min.x, top), pos2(ui.available_rect_before_wrap().max.x, top + max_h));
     let generation_key = settings_generation_key(menu);
     let seen_key = settings_seen_key(menu);
@@ -249,41 +266,64 @@ fn settings_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, menu: &str, rows: fn
 fn family_reset(ui: &egui::Ui) {
     // last frame's rects become "prev": the flyout's keep-alive must recognise this frame's
     // children (a colour picker under it) before they are drawn again
-    let cur = ui.data_mut(|d| d.get_temp::<Vec<Rect>>(egui::Id::unique("tl-zoombar-family")).unwrap_or_default());
+    let cur = ui.data_mut(|d| d.get_temp::<Vec<Rect>>(host::id("tl-zoombar-family")).unwrap_or_default());
     ui.data_mut(|d| {
-        d.insert_temp(egui::Id::unique("tl-zoombar-family-prev"), cur);
-        d.insert_temp(egui::Id::unique("tl-zoombar-family"), Vec::<Rect>::new());
+        d.insert_temp(host::id("tl-zoombar-family-prev"), cur);
+        d.insert_temp(host::id("tl-zoombar-family"), Vec::<Rect>::new());
     });
 }
 
 fn family_push(ui: &egui::Ui, rect: Rect) {
     ui.data_mut(|d| {
-        let mut v = d.get_temp::<Vec<Rect>>(egui::Id::unique("tl-zoombar-family")).unwrap_or_default();
+        let mut v = d.get_temp::<Vec<Rect>>(host::id("tl-zoombar-family")).unwrap_or_default();
         v.push(rect);
-        d.insert_temp(egui::Id::unique("tl-zoombar-family"), v);
+        d.insert_temp(host::id("tl-zoombar-family"), v);
     });
 }
 
 fn family_contains(ui: &egui::Ui, pos: Pos2) -> bool {
-    ui.data(|d| d.get_temp::<Vec<Rect>>(egui::Id::unique("tl-zoombar-family")).unwrap_or_default()).iter().any(|r| r.contains(pos))
+    ui.data(|d| d.get_temp::<Vec<Rect>>(host::id("tl-zoombar-family")).unwrap_or_default()).iter().any(|r| r.contains(pos))
 }
 
 fn family_contains_prev(ui: &egui::Ui, pos: Pos2) -> bool {
-    ui.data(|d| d.get_temp::<Vec<Rect>>(egui::Id::unique("tl-zoombar-family-prev")).unwrap_or_default()).iter().any(|r| r.contains(pos))
+    ui.data(|d| d.get_temp::<Vec<Rect>>(host::id("tl-zoombar-family-prev")).unwrap_or_default()).iter().any(|r| r.contains(pos))
 }
 
 /// Shared one-per-popup state of the settings' little popups: which colour picker is open, where
 /// it sits, and the time its keep-alive grace runs from.
 fn color_open_key() -> egui::Id {
-    egui::Id::unique("tl-zoombar-color-open")
+    host::id("tl-zoombar-color-open")
 }
 
 fn color_rect_key() -> egui::Id {
-    egui::Id::unique("tl-zoombar-color-rect")
+    host::id("tl-zoombar-color-rect")
+}
+
+/// The frame of every popup the sliders open (settings menus, flyouts, colour pickers): egui's popup frame without its
+/// thin outline, so they sit on the Timeline as plain panels.
+pub(crate) fn popup_frame(style: &egui::Style) -> egui::Frame {
+    egui::Frame::popup(style).stroke(egui::Stroke::NONE)
+}
+
+/// The top-left corner of a popup of `size` that opens at `mouse`: the pointer sits on the corner a perfectly square
+/// window would put there. The popup opens to the right of and below the pointer, and turns to the left or above it
+/// when it would not fit on screen that way; it is kept inside `screen` either way.
+pub(crate) fn popup_corner(mouse: Pos2, size: egui::Vec2, screen: Rect) -> Pos2 {
+    let along = |at: f32, length: f32, low: f32, high: f32| {
+        let corner = if at + length <= high || at - length < low { at } else { at - length };
+        corner.min(high - length).max(low)
+    };
+    pos2(along(mouse.x, size.x, screen.left(), screen.right()), along(mouse.y, size.y, screen.top(), screen.bottom()))
+}
+
+/// What a settings popup remembers of its last drawing: its visible frame's size, and where that frame sits from the
+/// popup area's own corner, so the next opening can be placed on the mouse the moment it appears.
+fn popup_measure_key(popup_id: egui::Id) -> egui::Id {
+    popup_id.with("frame-measure")
 }
 
 fn grace_key() -> egui::Id {
-    egui::Id::unique("tl-zoombar-grace")
+    host::id("tl-zoombar-grace")
 }
 
 /// Forget every transient of the settings popups (the Minimap flyout, the colour pickers and
@@ -298,16 +338,16 @@ pub(super) fn zoombar_state_reset(ctx: &egui::Context) {
         d.insert_temp(controls_listen_track_key(), false);
         d.insert_temp(color_rect_key(), Rect::NOTHING);
         d.insert_temp(grace_key(), -1e9f64);
-        d.insert_temp(egui::Id::unique("tl-zoombar-family"), Vec::<Rect>::new());
-        d.insert_temp(egui::Id::unique("tl-zoombar-family-prev"), Vec::<Rect>::new());
+        d.insert_temp(host::id("tl-zoombar-family"), Vec::<Rect>::new());
+        d.insert_temp(host::id("tl-zoombar-family-prev"), Vec::<Rect>::new());
         // a fresh opening: the settings menu must start scrolled to its bottom again
         let generation = d.get_temp::<u64>(generation_key).unwrap_or(0).wrapping_add(1);
         d.insert_temp(generation_key, generation);
         for id in ["timeline-zoombar-advanced-flyout", "timeline-track-slider-advanced-flyout"] {
-            d.insert_temp(egui::Id::unique(id).with("rect"), Rect::NOTHING);
-            d.insert_temp(egui::Id::unique(id).with("stamp"), -1e9f64);
-            d.insert_temp(egui::Id::unique(id).with("height"), 110.0f32);
-            d.insert_temp(egui::Id::unique(id).with("open"), false);
+            d.insert_temp(host::id(id).with("rect"), Rect::NOTHING);
+            d.insert_temp(host::id(id).with("stamp"), -1e9f64);
+            d.insert_temp(host::id(id).with("height"), 110.0f32);
+            d.insert_temp(host::id(id).with("open"), false);
         }
     });
 }
@@ -427,8 +467,8 @@ fn closest_six(digits: &str) -> String {
     format!("#{six}").to_lowercase()
 }
 
-/// A colour setting row: the label, and a dark swatch (a lighter outline) showing the colour's hex
-/// code in white. Clicking the swatch (a pointing hand) opens the colour picker -- a hue /
+/// A colour setting row: the label, and a swatch filled with the colour itself (a lighter outline).
+/// Clicking the swatch (a pointing hand) opens the colour picker -- a hue /
 /// saturation wheel, a brightness slider and a hex field, everything live. ONE call draws the row
 /// and runs its picker; copy that one line to add another colour setting anywhere.
 struct ColorSetting<'a> {
@@ -450,23 +490,13 @@ fn color_setting(
     let mut changed = false;
     let row_w = ui.available_width().max(170.0);
     let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), Sense::hover());
-    let base = parse_hex_color(color, Color32::from_rgb(0x58, 0x95, 0xec));
     let galley = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.5), t.text);
-    // the row is a centered group like the pill rows: label, a small gap, the hex box
-    let box_w = 72.0;
+    // the row is a centered group like the pill rows: label, a small gap, the colour
+    let box_w = 56.0;
     let gap = 6.0;
     let group_w = galley.size().x + gap + box_w;
     let x0 = row.center().x - group_w / 2.0;
     let swatch = Rect::from_min_size(pos2(x0 + galley.size().x + gap, row.center().y - 11.0), egui::vec2(box_w, 22.0));
-    let resp = ui.interact(swatch, id, Sense::click());
-    auto.add_response(&format!("{automation_id}.swatch"), &resp, &format!("{label} swatch"));
-    if resp.hovered() {
-        crate::panels::timeline::scrollbars::slider_cursor(ui.ctx(), CursorIcon::PointingHand);
-    }
-    let p = ui.painter();
-    p.rect_filled(swatch, 3.0, Color32::from_gray(16));
-    p.rect_stroke(swatch, 3.0, Stroke::new(1.0, Color32::from_gray(64)), StrokeKind::Inside);
-    p.text(swatch.center(), Align2::CENTER_CENTER, color.as_str(), Tokens::ui(12.5), Color32::WHITE);
     ui.painter().galley(pos2(x0, row.center().y - galley.size().y / 2.0), galley, t.text);
     // the reset button at the row's right end, the same as Effect Controls' parameter reset
     let rr = Rect::from_center_size(pos2(row.max.x - 14.0, row.center().y), vec2(16.0, 16.0));
@@ -478,6 +508,32 @@ fn color_setting(
         changed = true;
         ui.data_mut(|d| d.remove_temp::<String>(id.with("hex")));
     }
+    changed |= color_swatch(ui, auto, menu_rect, color, ColorSetting { automation_id, id, label, default }, swatch).0;
+    changed
+}
+
+/// The swatch of a colour setting at `swatch`, filled with the colour itself, and the picker it opens beside the menu at
+/// `menu_rect`. Returns whether the colour changed, and the picker's rect while it is open.
+fn color_swatch(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    menu_rect: Rect,
+    color: &mut String,
+    setting: ColorSetting<'_>,
+    swatch: Rect,
+) -> (bool, Option<Rect>) {
+    let ColorSetting { automation_id, id, label, .. } = setting;
+    let mut changed = false;
+    let mut picker_rect = None;
+    let base = parse_hex_color(color, Color32::from_rgb(0x58, 0x95, 0xec));
+    let resp = ui.interact(swatch, id, Sense::click());
+    auto.add_response(&format!("{automation_id}.swatch"), &resp, &format!("{label} swatch"));
+    if resp.hovered() {
+        crate::panels::timeline::scrollbars::slider_cursor(ui.ctx(), CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect_filled(swatch, 3.0, base);
+    p.rect_stroke(swatch, 3.0, Stroke::new(1.0, Color32::from_gray(90)), StrokeKind::Inside);
     // one colour picker open at a time, remembered under a shared key so opening the menu afresh
     // can clear it
     let open_now = ui.data(|d| d.get_temp::<Option<egui::Id>>(color_open_key())).flatten() == Some(id);
@@ -507,7 +563,7 @@ fn color_setting(
             .interactable(true)
             .accessible_name(label.to_string())
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                popup_frame(ui.style()).show(ui, |ui| {
                     // the wheel: hue around the ring, saturation towards the edge. One seamless
                     // mesh, so it is just colours -- no seams between the parts.
                     let (slot, resp) = ui.allocate_exact_size(egui::vec2(132.0, 132.0), Sense::click_and_drag());
@@ -572,7 +628,9 @@ fn color_setting(
                     }
                 });
             });
+        auto.add(&format!("{automation_id}.frame"), panel.response.rect, &format!("{label} color picker"));
         family_push(ui, panel.response.rect);
+        picker_rect = Some(panel.response.rect);
         ui.data_mut(|d| {
             d.insert_temp(color_rect_key(), panel.response.rect);
             d.insert_temp(id.with("wheel-size"), panel.response.rect.size());
@@ -594,7 +652,29 @@ fn color_setting(
             ui.data_mut(|d| d.insert_temp(color_open_key(), None::<egui::Id>));
         }
     }
-    changed
+    (changed, picker_rect)
+}
+
+/// Closes the Label's colour picker, so a tab menu opens with it shut.
+pub(crate) fn close_label_picker(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(color_open_key(), None::<egui::Id>));
+}
+
+/// The swatch of a sequence tab's Label, with the same picker as the indicator colours.
+pub(crate) fn label_swatch(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    menu_rect: Rect,
+    color: &mut String,
+    swatch: Rect,
+) -> (bool, Option<Rect>) {
+    let setting = ColorSetting {
+        automation_id: "timeline.tab.label",
+        id: host::id("timeline-tab-label-color"),
+        label: tl!("Label"),
+        default: filmcraft_project::TabLabel::DEFAULT_COLOR,
+    };
+    color_swatch(ui, auto, menu_rect, color, setting, swatch)
 }
 
 /// The zoom-bar settings popup opened from the Timeline's own menu ("Timeline Slider Settings",
@@ -613,16 +693,15 @@ pub(super) fn zoombar_settings_popup(app: &mut FilmcraftApp, ui: &mut egui::Ui) 
     } else {
         pos
     };
-    let panel = egui::Area::new(egui::Id::unique("tl-zoombar-settings-from-menu"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .fade_in(false)
-        .interactable(true)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                zoombar_settings(app, ui);
-            });
-        });
+    let panel =
+        egui::Area::new(host::id("tl-zoombar-settings-from-menu")).order(egui::Order::Foreground).fixed_pos(pos).fade_in(false).interactable(true).show(
+            ui.ctx(),
+            |ui| {
+                popup_frame(ui.style()).show(ui, |ui| {
+                    zoombar_settings(app, ui);
+                });
+            },
+        );
     if !controls_capturing(ui)
         && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
@@ -649,20 +728,16 @@ fn settings_heading_with_hint_center(ui: &mut egui::Ui, t: &Tokens, label: &str,
     let galley = ui.painter().layout(label.to_string(), Tokens::ui(11.5), t.text, r.width().max(40.0));
     let right = r.center().x + galley.size().x / 2.0;
     ui.painter().galley(pos2(r.center().x - galley.size().x / 2.0, r.center().y - galley.size().y / 2.0), galley, t.text);
-    setting_hint_at(ui, pos2(hint_center_x.unwrap_or(right + 12.0), r.center().y), hint);
+    setting_hint_at(ui, pos2(hint_center_x.unwrap_or(right + slider_controls::HINT_AT), r.center().y), hint);
 }
 
 /// An immediate, non-interactive hint: it exists only while the question mark is hovered.
-fn setting_hint(ui: &egui::Ui, row: Rect, text: &str) {
-    setting_hint_at(ui, pos2(row.right() - 10.0, row.center().y), text);
-}
-
 fn setting_hint_at(ui: &egui::Ui, center: Pos2, text: &str) {
     let mark = Rect::from_center_size(center, vec2(16.0, 16.0));
     ui.painter().circle_stroke(mark.center(), 5.2, Stroke::new(0.9, Color32::from_gray(125)));
     ui.painter().text(mark.center(), Align2::CENTER_CENTER, "?", Tokens::ui(7.15), Color32::from_gray(125));
     if ui.input(|i| i.pointer.hover_pos().is_some_and(|p| mark.contains(p))) {
-        let frame = egui::Frame::popup(ui.style());
+        let frame = popup_frame(ui.style());
         let margin = frame.total_margin();
         let screen = ui.ctx().content_rect();
         let max_text_width = (screen.width() - margin.left - margin.right - 8.0).max(40.0);
@@ -729,19 +804,52 @@ pub(super) fn close_zoombar_popup(ctx: &egui::Context) {
 pub fn zoombar_hide_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
     hide_dialog(app, ctx, false);
     hide_dialog(app, ctx, true);
+    timer::timer_hide_dialog(app, ctx);
+    mix_hide_dialog(app, ctx);
     right_click_dialog(app, ctx);
     snap_requires_decoupling_dialog(app, ctx);
 }
 
+/// The window that comes up when the Mix track is hidden: how to bring it back.
+fn mix_hide_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if !app.tl.mix_hide_dialog_open {
+        return;
+    }
+    let mut dismiss = false;
+    egui::Window::new(tl!("Hide Track"))
+        .id(egui::Id::unique("timeline-mix-hide-dialog"))
+        .order(egui::Order::Tooltip)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(egui::vec2(440.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tl!("You can bring it back anytime by right clicking the timeline and selecting \"Unhide Mix Track\" at the bottom of the list."));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = ui.button(tl!("OK"));
+                app.auto.add("timeline.mix.hideDialog.ok", ok.rect, "Close the dialog");
+                if ok.clicked() {
+                    dismiss = true;
+                }
+            });
+        });
+    if dismiss {
+        app.tl.mix_hide_dialog_open = false;
+        ctx.request_repaint();
+    }
+}
+
 fn right_click_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let id = egui::Id::unique("timeline-right-click-dialog");
+    let id = host::id("timeline-right-click-dialog");
     if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         return;
     }
     let mut dismiss = false;
-    let left = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("timeline-left-click-rejected"))).unwrap_or(false);
+    let left = ctx.data(|d| d.get_temp::<bool>(host::id("timeline-left-click-rejected"))).unwrap_or(false);
     egui::Window::new(tl!("Shortcut unavailable"))
-        .id(egui::Id::unique("timeline-right-click-dialog-window"))
+        .id(host::id("timeline-right-click-dialog-window"))
         .order(egui::Order::Tooltip)
         .collapsible(false)
         .resizable(false)
@@ -769,13 +877,13 @@ fn right_click_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 fn snap_requires_decoupling_dialog(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let id = egui::Id::unique("timeline-snap-requires-decoupling");
+    let id = host::id("timeline-snap-requires-decoupling");
     if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         return;
     }
     let mut dismiss = false;
     egui::Window::new(tl!("Snap to Tracks"))
-        .id(egui::Id::unique("timeline-snap-requires-decoupling-window"))
+        .id(host::id("timeline-snap-requires-decoupling-window"))
         .order(egui::Order::Tooltip)
         .collapsible(false)
         .resizable(false)
@@ -807,6 +915,9 @@ pub(super) fn promote_slider_dialogs(app: &FilmcraftApp, ctx: &egui::Context) {
         if if track { app.tl.track_hide_dialog_open } else { app.tl.zoombar_hide_dialog_open } {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(("timeline-zoombar-hide-dialog", track))));
         }
+    }
+    if app.tl.mix_hide_dialog_open {
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("timeline-mix-hide-dialog")));
     }
     for (state, window) in [
         ("timeline-right-click-dialog", "timeline-right-click-dialog-window"),
@@ -927,14 +1038,22 @@ pub(super) fn timeline_scrollbar_placement(app: &FilmcraftApp) -> TimelineScroll
     let bar_hidden = app.session.state.timeline_ui.zoom_bar_hidden;
     let (tracks_hidden, side_left, side_off) = track_slider_column(app);
     let bar_top = !bar_hidden && app.session.state.timeline_ui.alternate_slider_position;
+    let ui_state = &app.session.state.timeline_ui;
+    let strip_h = match (bar_top, ui_state.slider_minimap && ui_state.show_position_indicator) {
+        // at the top the indicator hangs under the bar: the strip keeps all of it, and some air, clear of the Timeline
+        (true, true) => SCROLLBAR_H + TOP_INDICATOR_ROOM,
+        (true, false) | (false, true) => SCROLLBAR_H,
+        // the strip gives the indicator's room back to the Timeline while the indicator is off
+        (false, false) => SCROLLBAR_H - INDICATOR_ROOM,
+    };
     TimelineScrollbarPlacement {
         bar_hidden,
         tracks_hidden,
         side_left,
         side_off,
         bar_top,
-        top_off: if bar_top { SCROLLBAR_H } else { 0.0 },
-        bottom_off: if !bar_hidden && !bar_top { SCROLLBAR_H } else { 0.0 },
+        top_off: if bar_top { strip_h } else { 0.0 },
+        bottom_off: if !bar_hidden && !bar_top { strip_h } else { 0.0 },
     }
 }
 
@@ -942,14 +1061,15 @@ pub(super) fn timeline_scrollbar_placement(app: &FilmcraftApp) -> TimelineScroll
 pub(super) struct TrackHeightControlLayout {
     pub(super) video_area: Rect,
     pub(super) audio_area: Rect,
-    pub(super) split_y: f32,
+    /// The bottom of the black line: the audio slider starts a little below it.
+    pub(super) band_bottom: f32,
     pub(super) video_slots: f32,
     pub(super) audio_slots: f32,
     pub(super) bar_top: bool,
 }
 
 pub(super) fn resize_track_heights_from_control(app: &mut FilmcraftApp, ctx: &egui::Context, layout: TrackHeightControlLayout, dy: f32) {
-    let TrackHeightControlLayout { video_area, audio_area, split_y, video_slots, audio_slots, bar_top } = layout;
+    let TrackHeightControlLayout { video_area, audio_area, band_bottom, video_slots, audio_slots, bar_top } = layout;
     let outer = if bar_top { 5.0 } else { 2.0 };
     let timeline = &mut app.ui.timeline;
     resize_tracks_from_timeline(
@@ -965,7 +1085,7 @@ pub(super) fn resize_track_heights_from_control(app: &mut FilmcraftApp, ctx: &eg
         &mut timeline.a_scroll,
         audio_area.height(),
         audio_slots,
-        (audio_area.max.y - outer - split_y - super::DIVIDER_H - 3.0).max(1.0),
+        (audio_area.max.y - outer - band_bottom).max(1.0),
         dy,
     );
     app.tl.track_anim = None;
@@ -973,7 +1093,7 @@ pub(super) fn resize_track_heights_from_control(app: &mut FilmcraftApp, ctx: &eg
 }
 
 /// Draw the side sliders and merge their pointer affordance into the shared Timeline cursor state.
-pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui: &mut egui::Ui, layout: TrackSliderLayout, tokens: &Tokens) {
+pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui: &mut egui::Ui, layout: TrackSliderLayout<'_>, tokens: &Tokens) {
     let on_side = track_sliders::draw_track_sliders(app, ui, layout, tokens);
     app.tl.zoombar_point_cursor |= on_side;
 }

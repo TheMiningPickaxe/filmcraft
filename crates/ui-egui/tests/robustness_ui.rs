@@ -162,6 +162,10 @@ fn frame_worker_survives_a_panicking_job_and_keeps_rendering() {
     let at_last_fault = at_last_fault.unwrap_or(u64::MAX);
     assert!(jobs(&st) > at_last_fault.saturating_add(workers as u64), "workers still finish jobs after the panics (from {at_last_fault}): {st}");
     assert_eq!(d.harness.state().frames.queue_len(), 0, "no job stuck in the queue");
+    // the error window reads the summary the hook keeps, so that summary names the panic and the worker that hit it
+    let summary = craft::platform::logs::crash::take_last().expect("the panic hook kept a summary of the worker's panic");
+    assert!(summary.contains("injected decode fault"), "the summary carries the panic's own message: {summary}");
+    assert!(summary.contains("filmcraft-frames-"), "the summary names the worker thread: {summary}");
 }
 
 /// The error `Prompt` is a dialog named by its title; its heading carries the same name.
