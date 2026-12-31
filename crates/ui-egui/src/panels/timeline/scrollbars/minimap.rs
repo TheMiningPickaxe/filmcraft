@@ -498,12 +498,15 @@ pub(super) fn draw_position_indicator(app: &FilmcraftApp, ui: &egui::Ui, bar: Re
         let vis_s = if vis.is_finite() && vis > 0.0 { vis } else { minimap_span };
         let a = minimap_x(scroll);
         let b = minimap_x(scroll + vis_s);
-        // The marker is the visible window on the map: 2 px shorter overall and at least 2 px
-        // wide. Each edge tracks its own side of the window -- the left edge never moves when
-        // the view sits at the very start of the Timeline and only collapses, and the right edge
-        // never moves at the very end -- so zooming at an end cannot make it creep either way.
-        let x0 = (a + 1.0).min(bar.max.x - 2.0).max(bar.min.x);
-        let x1 = ((b - 1.0).max(x0 + 2.0)).min(bar.max.x);
+        // The marker is the visible window on the map: a point shorter at each end and at least 3 pixels wide. It is
+        // laid out from the window's middle, in whole pixels either side of it, so a centre zoom leaves it standing
+        // however narrow the window is.
+        let ppp = ui.ctx().pixels_per_point();
+        let middle = (minimap_x(scroll + vis_s / 2.0) * ppp).floor();
+        let half = (((b - a - 2.0) * ppp - 1.0) / 2.0).floor().max(1.0);
+        let width = (2.0 * half + 1.0) / ppp;
+        let x0 = ((middle - half) / ppp).min(bar.max.x - width).max(bar.min.x);
+        let x1 = (x0 + width).min(bar.max.x);
         // At the default colour, match the Timeline playhead (including the Appearance highlight).
         // A user-selected colour still takes precedence.
         let marker = if app.session.state.timeline_ui.position_indicator_color.eq_ignore_ascii_case("#5895ec") {

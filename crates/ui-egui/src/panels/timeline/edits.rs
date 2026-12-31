@@ -41,31 +41,35 @@ fn overflow_new_tracks(app: &FilmcraftApp, ctx: &egui::Context, edits: &mut [Tim
     for edit in edits {
         let TimelineEdit::Clip(EditEvent::Update { value, .. } | EditEvent::Commit { after: value, .. }) = edit else { continue };
         let ClipEdit::Move { clips, new_track, track_delta, .. } = value else { continue };
-        if *new_track || *track_delta != 0 {
+        if *new_track {
             continue;
         }
         let Some(kind) = clips.first().and_then(|c| seq.find_item(ClipId(c.0))).and_then(|(tid, _)| seq.track(tid)).map(|t| t.kind) else { continue };
-        *new_track = match kind {
-            TrackKind::Video => {
+        match kind {
+            TrackKind::Video if *track_delta == 0 => {
                 let top = layout.rows.iter().filter(|r| r.kind == TrackKind::Video).map(|r| r.rect.min.y).reduce(f32::min);
-                pointer.y < layout.content.min.y || top.is_some_and(|top| pointer.y < top)
+                *new_track = pointer.y < layout.content.min.y || top.is_some_and(|top| pointer.y < top);
             }
+            TrackKind::Video => {}
             TrackKind::Audio => {
                 let bottom = layout.rows.iter().filter(|r| r.kind == TrackKind::Audio).map(|r| r.rect.max.y).reduce(f32::max);
-                pointer.y > layout.audio_bottom || bottom.is_some_and(|bottom| pointer.y > bottom)
+                if pointer.y > layout.audio_bottom || bottom.is_some_and(|bottom| pointer.y > bottom) {
+                    // the widget counts its stand-in row under the last track as a track to move to
+                    (*new_track, *track_delta) = (true, 0);
+                }
             }
-        };
+        }
     }
 }
 
-/// Marker `id` was dragged to `start` with `duration`. The drag is in ticks; a moved start lands on a frame, as a marker
-/// added at the playhead does (#1348). A start the gesture left alone (an end-handle drag) stays exactly where it was,
-/// even between frames.
+/// Marker `id` was dragged to `start` with `duration`. The drag is in ticks; a moved start lands on a step of what the
+/// Timeline counts in (a frame, or a finer unit), as a marker added at the playhead does (#1348). A start the gesture
+/// left alone (an end-handle drag) stays exactly where it was, even between steps.
 pub(super) fn move_marker(app: &mut FilmcraftApp, id: u64, start: Tick, duration: Tick) {
     let Some(seq) = app.session.active_sequence() else { return };
     let rate = seq.settings.frame_rate;
     let unmoved = seq.markers.iter().any(|m| m.id.0 == id && m.start == start);
-    let start = if unmoved { start } else { rate.snap_nearest(start).max(Tick::ZERO) };
+    let start = if unmoved { start } else { app.session.playhead_rate().snap_nearest(start).max(Tick::ZERO) };
     exec(app, "markers.edit", json!({"marker": id, "time": start.0, "durationFrames": rate.frame_at(duration)}));
 }
 
@@ -374,6 +378,7 @@ fn open_clip(app: &mut FilmcraftApp, clip: craft::timeline::ClipId) {
 fn playhead(app: &mut FilmcraftApp, event: &EditEvent<Tick>) {
     match event {
         EditEvent::Begin { .. } => {
+            app.tl.scrubbing = true;
             // the Source monitor runs on its own clock; `stop_for_scrub` leaves it alone
             app.stop_source();
             app.stop_for_scrub();
@@ -407,13 +412,18 @@ fn work_area(app: &mut FilmcraftApp, event: &DragEvent<craft::timeline::TimeRang
 }
 
 pub(super) fn master_volume(app: &mut FilmcraftApp, event: &EditEvent<f32>) {
+    strip_volume(app, &json!("Mix"), event);
+}
+
+/// A change to the volume of a mixer strip (`"Mix"`, or a track's id), made by dragging or typing its number.
+pub(super) fn strip_volume(app: &mut FilmcraftApp, strip: &serde_json::Value, event: &EditEvent<f32>) {
     let now = app.session.playhead();
     match event {
-        EditEvent::Update { value, .. } => exec(app, "mixer.touch", json!({"strip": "Mix", "lane": LANE_VOLUME, "value": value, "time": now.0})),
-        EditEvent::Commit { .. } => exec(app, "mixer.release", json!({"strip": "Mix", "lane": LANE_VOLUME, "time": now.0})),
+        EditEvent::Update { value, .. } => exec(app, "mixer.touch", json!({"strip": strip, "lane": LANE_VOLUME, "value": value, "time": now.0})),
+        EditEvent::Commit { .. } => exec(app, "mixer.release", json!({"strip": strip, "lane": LANE_VOLUME, "time": now.0})),
         // Escape takes the touch back, samples recorded in a running pass included, as the Track Mixer's faders do
-        EditEvent::Cancel { .. } => exec(app, "mixer.release", json!({"strip": "Mix", "lane": LANE_VOLUME, "time": now.0, "cancel": true})),
-        EditEvent::Set { after, .. } => exec(app, "mixer.setValue", json!({"strip": "Mix", "lane": LANE_VOLUME, "value": after})),
+        EditEvent::Cancel { .. } => exec(app, "mixer.release", json!({"strip": strip, "lane": LANE_VOLUME, "time": now.0, "cancel": true})),
+        EditEvent::Set { after, .. } => exec(app, "mixer.setValue", json!({"strip": strip, "lane": LANE_VOLUME, "value": after})),
         _ => {}
     }
 }

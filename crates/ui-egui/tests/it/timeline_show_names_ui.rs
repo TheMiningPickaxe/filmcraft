@@ -58,4 +58,3 @@ fn a_hidden_name_keeps_the_speed_label() {
     d.frames(3);
     assert!(texts(&d).iter().any(|t| t.contains("[50%]")), "the speed is still drawn: {:?}", texts(&d));
 }
-

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::dock::{LayoutExt as _, PanelKind};
-use crate::panels::timeline::{Tokens, close_label_picker, controls_arrow, label_swatch, pill_switch, popup_corner, popup_frame};
+use crate::panels::timeline::{Tokens, close_color_picker, controls_arrow, label_swatch, pill_switch, popup_corner, popup_frame};
 
 /// Room after a tab's name for its menu button.
 const MENU_ROOM: &str = "\u{2003}\u{2002}\u{2009}";
@@ -62,7 +62,7 @@ pub struct TabMenu {
 
 impl TabMenu {
     fn new(ctx: &egui::Context, id: u64, at: egui::Pos2) -> Self {
-        close_label_picker(ctx);
+        close_color_picker(ctx);
         Self { id, at, opened: ctx.cumulative_frame_nr(), flyout: None, flyout_stamp: 0.0 }
     }
 }
@@ -94,6 +94,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, open: &[(u64, String)], a
         }
     }
     // The strip gives only the shown tab a ×, before its name; `tab_buttons` shows one on every tab.
+    // where the strip's shapes begin in this layer
+    let painted = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |list| list.next_idx().0));
     let strip = DocumentTabs::new(tl!("Sequences"), &tabs)
         .automation_key("timeline.tabs")
         .reorderable(true)
@@ -115,7 +117,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, open: &[(u64, String)], a
             )
         });
     }
-    tab_buttons(app, ui, open, active, &mut events);
+    tab_buttons(app, ui, open, active, &mut events, painted);
     events
 }
 
@@ -140,9 +142,44 @@ fn name_left(ui: &egui::Ui, tab: Rect, lead: &str) -> Option<f32> {
 /// What the tab buttons were last placed from: the tabs, the shown one, the header and the places found for them.
 pub type TabPlaces = (Vec<(u64, String)>, Option<u64>, Rect, Vec<Rect>);
 
+/// Takes away the filled boxes painted since `from` in `layer` that lie inside `area`. A focus ring, which has no fill,
+/// stays.
+fn remove_fills(ctx: &egui::Context, layer: egui::LayerId, from: usize, area: Rect) {
+    fn boxed(shape: &egui::Shape, area: Rect) -> bool {
+        matches!(shape, egui::Shape::Rect(back) if back.fill != Color32::TRANSPARENT && area.contains_rect(back.rect))
+    }
+    fn clear(shape: &mut egui::Shape, area: Rect) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter_mut().for_each(|shape| clear(shape, area)),
+            _ if boxed(shape, area) => *shape = egui::Shape::Noop,
+            _ => {}
+        }
+    }
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let found: Vec<usize> = list
+            .all_entries()
+            .enumerate()
+            .skip(from)
+            .filter(|(_, clipped)| matches!(clipped.shape, egui::Shape::Vec(_)) || boxed(&clipped.shape, area))
+            .map(|(at, _)| at)
+            .collect();
+        for at in found {
+            list.mutate_shape(egui::layers::ShapeIdx(at), |clipped| clear(&mut clipped.shape, area));
+        }
+    });
+}
+
 /// Draws and runs the × before each tab's name and the menu button after it. A click on a × the strip does not have
 /// itself is added to `events`.
-fn tab_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, open: &[(u64, String)], active: Option<u64>, events: &mut Vec<DocumentTabsEvent<u64>>) {
+fn tab_buttons(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    open: &[(u64, String)],
+    active: Option<u64>,
+    events: &mut Vec<DocumentTabsEvent<u64>>,
+    painted: usize,
+) {
     if ui.is_sizing_pass() {
         return;
     }
@@ -165,13 +202,21 @@ fn tab_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, open: &[(u64, String)]
             continue;
         };
         places.push(tab);
+        let label = app.session.state.timeline_ui.tab_labels.get(id).filter(|label| label.shown);
+        // without a Label square between them, the × stands six screen pixels nearer the name
+        let close_left = tab.left() + CLOSE_INSET + if label.is_none() { 6.0 / ui.ctx().pixels_per_point() } else { 0.0 };
         if active == Some(*id) {
             // the line takes in the × and the menu button's mark
-            crate::tab_underline::reach(ui.ctx(), tab, tab.left() + CLOSE_INSET + CLOSE_BUTTON * 0.5 - 3.5, tab.right() - MENU_INSET + 5.0);
+            crate::tab_underline::reach(ui.ctx(), tab, close_left + CLOSE_BUTTON * 0.5 - 3.5, tab.right() - MENU_INSET + 5.0);
         }
-        let close = Rect::from_center_size(pos2(tab.left() + CLOSE_INSET + CLOSE_BUTTON * 0.5, tab.center().y), Vec2::splat(CLOSE_BUTTON));
-        // The shown tab's × is the strip's own, which takes its clicks: it is only drawn over.
+        let close = Rect::from_center_size(pos2(close_left + CLOSE_BUTTON * 0.5, tab.center().y), Vec2::splat(CLOSE_BUTTON));
+        // The shown tab's × is the strip's own, which takes its clicks: it is only drawn over, and the light box the
+        // strip lays under it on hover is taken away.
         let hovered = if active == Some(*id) {
+            let own = tree.find_key(&format!("{key}.close")).first().and_then(|node| tree.bounds_of(*node));
+            if let Some(own) = own.filter(|own| own.is_finite()) {
+                remove_fills(ui.ctx(), ui.layer_id(), painted, own.expand(1.0));
+            }
             ui.rect_contains_pointer(close)
         } else {
             let response = ui.interact(close, ui.scope_id().with(("timeline-tab-close", *id)), Sense::click());
@@ -181,13 +226,14 @@ fn tab_buttons(app: &mut FilmcraftApp, ui: &mut egui::Ui, open: &[(u64, String)]
             }
             response.hovered()
         };
-        if let Some(label) = app.session.state.timeline_ui.tab_labels.get(id).filter(|label| label.shown) {
+        if let Some(label) = label {
             // as far from the × mark as from the name
             let mark_end = close.center().x + 4.1;
             let lead = if active == Some(*id) { LABEL_ROOM.to_owned() } else { format!("{CLOSE_ROOM}{LABEL_ROOM}") };
             let center = name_left(ui, tab, &lead).map_or(close.right() + 4.0 + LABEL_SIDE * 0.5, |name| (mark_end + name) * 0.5);
             let square = Rect::from_center_size(pos2(center, tab.center().y), Vec2::splat(LABEL_SIDE));
             ui.painter().rect_filled(square, 0.0, Color32::from_hex(&label.color).unwrap_or(MARK));
+            ui.painter().rect_stroke(square, 0.0, egui::Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
         }
         ui.painter().rect_filled(close, 0.0, back);
         let stroke = Stroke::new(1.2, if hovered { bright } else { MARK });
@@ -347,28 +393,9 @@ fn toggle_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, width: f32
     picker
 }
 
-/// The colour a sequence is known by in lists: its tab's Label while that shows, else its item's label colour.
-fn sequence_color(app: &FilmcraftApp, id: u64) -> Color32 {
-    if let Some(color) = app.session.state.timeline_ui.tab_labels.get(&id).filter(|label| label.shown).and_then(|label| Color32::from_hex(&label.color).ok()) {
-        return color;
-    }
-    item_color(app, id)
-}
-
-/// The label colour of a sequence's project item.
-fn item_color(app: &FilmcraftApp, id: u64) -> Color32 {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    app.session.project.item(filmcraft_project::ItemId(id)).map_or(MARK, |item| {
-        let color = crate::panels::labels::rgba(&app.session.prefs.labels, item.label, item.custom_label_color);
-        Color32::from_rgb(byte(color.r), byte(color.g), byte(color.b))
-    })
-}
-
-/// A sequence in the Sync list: its colour square and name in `rect`, clipped to it.
-fn sequence_entry(ui: &mut egui::Ui, t: &Tokens, rect: Rect, color: Color32, name: &str) {
-    let square = Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(10.0));
-    ui.painter().rect_filled(square, 0.0, color);
-    let clip = Rect::from_min_max(pos2(square.right() + 6.0, rect.top()), rect.right_bottom());
+/// A sequence in the Sync list: its name in `rect`, clipped to it.
+fn sequence_entry(ui: &mut egui::Ui, t: &Tokens, rect: Rect, name: &str) {
+    let clip = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top()), rect.right_bottom());
     ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), egui::Align2::LEFT_CENTER, name, Tokens::ui(11.5), t.text);
 }
 
@@ -396,10 +423,7 @@ pub(crate) fn sync_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, i
     ui.painter().rect_filled(list, 3.0, Color32::from_gray(16));
     let name = choice.and_then(|choice| others.iter().find(|(id, _)| *id == choice));
     match name {
-        Some((chosen, name)) => {
-            let color = sequence_color(app, *chosen);
-            sequence_entry(ui, t, Rect::from_min_max(list.min, pos2(list.right() - 18.0, list.bottom())), color, name);
-        }
+        Some((_, name)) => sequence_entry(ui, t, Rect::from_min_max(list.min, pos2(list.right() - 18.0, list.bottom())), name),
         None => {
             ui.painter().text(list.center(), egui::Align2::CENTER_CENTER, tl!("No other sequences"), Tokens::ui(11.5), t.text_faint);
         }
@@ -428,8 +452,7 @@ pub(crate) fn sync_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, i
                 if response.hovered() || Some(*other) == choice {
                     ui.painter().rect_filled(row, 4.0, t.switch_border.gamma_multiply(0.35));
                 }
-                let color = sequence_color(app, *other);
-                sequence_entry(ui, t, row, color, name);
+                sequence_entry(ui, t, row, name);
                 if response.clicked() {
                     app.tl.sync_choice = Some(*other);
                     app.tl.sync_list_open = false;

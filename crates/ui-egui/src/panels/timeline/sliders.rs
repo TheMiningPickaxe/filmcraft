@@ -76,7 +76,18 @@ pub(super) fn before(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 /// Keep the zoom targets within the limits of the width the widget showed last, and run the track sliders' animation.
 pub(super) fn limits(app: &mut FilmcraftApp, ctx: &egui::Context, seq: &Sequence) {
     let width = app.last_timeline_width;
-    geometry::clamp_zoom_to_width(&mut app.ui.timeline, seq.duration().seconds(), width, app.session.state.timeline_ui.max_zoom_secs());
+    let seconds = seq.duration().seconds();
+    geometry::clamp_zoom_to_width(&mut app.ui.timeline, seconds, width, app.session.state.timeline_ui.max_zoom_secs());
+    // the view stays within the Timeline's length; a drag may carry it past, and the drop then lengthens the Timeline
+    if width > 1.0 && !ctx.input(|i| i.pointer.any_down()) {
+        // Playhead Centering holds a playhead near the end in the middle
+        let centred = app.session.state.timeline_ui.playhead_centering.then(|| app.session.precise_playhead().seconds().min(seconds));
+        let v = &mut app.ui.timeline;
+        for (scroll, pps) in [(&mut v.scroll, v.pps), (&mut v.target_scroll, v.target_pps)] {
+            let middle = centred.map_or(0.0, |playhead| playhead - f64::from(width) / (2.0 * pps.max(1e-6)));
+            *scroll = scroll.min(geometry::max_scroll(seconds, width, pps).max(middle));
+        }
+    }
     scrollbars::animate_track_sliders(app, ctx);
 }
 
@@ -240,7 +251,7 @@ pub(super) fn rows_top(widget: Rect) -> f32 {
 
 /// The height of the Mix row under the audio pane: none while it is hidden.
 pub(super) fn master_h(app: &FilmcraftApp) -> f32 {
-    if app.session.state.timeline_ui.mix_track_hidden { 0.0 } else { PANE_MASTER_H }
+    if app.session.state.timeline_ui.mix_track_shown { PANE_MASTER_H } else { 0.0 }
 }
 
 /// The Mix row itself, across the headers and the lanes, while it is shown.
@@ -281,6 +292,8 @@ struct Panes {
     tracks: Rect,
     split_y: f32,
     content: Rect,
+    /// The room the caption tracks take above the video pane.
+    captions: f32,
 }
 
 fn panes(app: &FilmcraftApp, bands: &Bands, rows: &[TimelineRow], seq: &Sequence) -> Panes {
@@ -305,9 +318,13 @@ fn panes(app: &FilmcraftApp, bands: &Bands, rows: &[TimelineRow], seq: &Sequence
         (None, None) => app.tl.layout.as_ref().map_or(top + (bottom - top - PANE_DIVIDER_H).max(0.0) * tv.split, |l| l.split_y),
     };
     let tracks = Rect::from_min_max(pos2(left, top), widget.max);
-    let video = Rect::from_min_max(pos2(widget.min.x, top), pos2(widget.max.x, split_y));
+    // The caption tracks stand above the video tracks in room of their own, which these never scroll into: the video pane
+    // starts under them, as the audio pane ends above the Mix row.
+    let under_captions = rows.iter().filter(|row| row.kind == TrackKind::Caption).map(|row| row.rect.max.y).fold(top, f32::max).min(split_y).max(top);
+    let video = Rect::from_min_max(pos2(widget.min.x, under_captions), pos2(widget.max.x, split_y));
     let audio = Rect::from_min_max(pos2(widget.min.x, split_y + PANE_DIVIDER_H), pos2(widget.max.x, bottom));
-    Panes { video, audio, tracks, split_y, content: Rect::from_min_max(pos2(left, top), pos2(widget.max.x, widget.max.y)) }
+    let content = Rect::from_min_max(pos2(left, top), pos2(widget.max.x, widget.max.y));
+    Panes { video, audio, tracks, split_y, content, captions: under_captions - top }
 }
 
 /// Draw the bar and the side sliders over their bands and apply what their Controls bindings asked for.
@@ -316,6 +333,7 @@ pub(super) fn after(app: &mut FilmcraftApp, ui: &mut egui::Ui, bands: &Bands, se
     let tokens = Tokens::for_dark(app.ui.dark);
     let (nv, na) = (seq.video_tracks.len(), seq.audio_tracks.len());
     let panes = panes(app, bands, rows, seq);
+    app.tl.audio_room = panes.audio.height();
     app.tl.layout = Some(super::Layout {
         content: panes.content,
         ruler: Rect::from_min_max(pos2(panes.content.min.x, bands.widget.min.y + TOP_H - bands.shift - 24.0), pos2(panes.content.max.x, panes.content.min.y)),
@@ -344,7 +362,7 @@ pub(super) fn after(app: &mut FilmcraftApp, ui: &mut egui::Ui, bands: &Bands, se
         let line = Rect::from_x_y_ranges(row.rect.min.x..=panes.content.max.x, y - 1.0..=y + 1.0);
         app.auto.add(&format!("timeline.trackLine.{at}"), line, "Track line");
     }
-    paint_track_lines(app, ui, &panes, rows);
+    paint_track_lines(app, ui, &panes, rows, mix_row(app, bands));
     divider_reset(app, ui, &panes, rows, nv > 0 && na > 0, bands);
     let ((video_slots, video_count), (audio_slots, audio_count)) = pane_slots(app, seq);
     let min_v = scrollbars::track_min_height(panes.video.height(), video_slots.max(video_count));
@@ -400,6 +418,7 @@ pub(super) fn after(app: &mut FilmcraftApp, ui: &mut egui::Ui, bands: &Bands, se
         scrollbars::TrackSliderLayout {
             rect: full,
             video_area: panes.video,
+            captions_h: panes.captions,
             audio_area: panes.audio,
             tracks_area: panes.tracks,
             band: slider_room(divider_band(&panes, rows, ctx.pixels_per_point()), ctx.pixels_per_point()),
@@ -623,21 +642,22 @@ fn track_edges<'a>(panes: &Panes, rows: &'a [TimelineRow]) -> Vec<(&'a TimelineR
 
 /// The thin line between two tracks, drawn across the headers and the lanes alike up to the end of the time area just
 /// before the track sliders, centred on the edge between the two rows (the widget's own header rules sit inside the
-/// row above and are taken out in `timeline.rs`). Not the one against the black line, which has none.
-fn paint_track_lines(app: &FilmcraftApp, ui: &egui::Ui, panes: &Panes, rows: &[TimelineRow]) {
+/// row above and are taken out in `timeline.rs`). Not the one against the black line, which has none. The captions
+/// tracks have the same line under each, and the Mix row (`mix`) along its top, so they show with the headers hidden.
+fn paint_track_lines(app: &FilmcraftApp, ui: &egui::Ui, panes: &Panes, rows: &[TimelineRow], mix: Option<Rect>) {
     let env = craft::ui::runtime::env::Env::of(ui);
     let ink = craft::ui::style::rgba_color(env.tokens.color.line.divider);
     let ppp = ui.ctx().pixels_per_point();
     let width = (env.tokens.stroke.thin * ppp).round().max(1.0);
     // the playhead's line stays over them, as the widget draws it
     let hole = app.tl.axis.as_ref().zip(rows.first()).map(|(axis, row)| axis.x_of(app.session.precise_playhead(), row.lane_left)).filter(|x| x.is_finite());
-    for (row, y) in track_edges(panes, rows) {
-        let pane = if row.kind == craft::timeline::TrackKind::Video { panes.video } else { panes.audio };
-        let painter = ui.painter().with_clip_rect(Rect::from_x_y_ranges(row.rect.min.x..=panes.content.max.x, pane.min.y..=pane.max.y));
+    // one line from `from` at the height `y`, seen only within `within`
+    let line = |from: f32, y: f32, within: egui::Rangef| {
+        let painter = ui.painter().with_clip_rect(Rect::from_x_y_ranges(from..=panes.content.max.x, within));
         let top = (y * ppp - width / 2.0).round();
         let at = (top + width / 2.0) / ppp;
         let stroke = egui::Stroke::new(width / ppp, ink);
-        let (from, to) = (row.rect.min.x, panes.content.max.x);
+        let to = panes.content.max.x;
         match hole.filter(|x| *x > from && *x < to) {
             Some(x) => {
                 const HALF: f32 = 1.0;
@@ -648,6 +668,17 @@ fn paint_track_lines(app: &FilmcraftApp, ui: &egui::Ui, panes: &Panes, rows: &[T
                 painter.line_segment([pos2(from, at), pos2(to, at)], stroke);
             }
         }
+    };
+    for (row, y) in track_edges(panes, rows) {
+        let pane = if row.kind == craft::timeline::TrackKind::Video { panes.video } else { panes.audio };
+        line(row.rect.min.x, y, pane.y_range());
+    }
+    let captions = rows.iter().filter(|row| row.kind == craft::timeline::TrackKind::Caption && row.visible.height() > 0.0);
+    for row in captions.filter(|row| (row.visible.max.y - row.rect.max.y).abs() < 0.5) {
+        line(row.rect.min.x, row.rect.max.y, row.visible.y_range().expand(1.0));
+    }
+    if let Some(mix) = mix {
+        line(mix.min.x, mix.min.y, mix.y_range().expand(1.0));
     }
 }
 

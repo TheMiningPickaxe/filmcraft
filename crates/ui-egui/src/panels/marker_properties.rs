@@ -1,8 +1,9 @@
 //! Marker editing and project palette creation are separate, undoable operations.
+use super::marker_dialog::EditMarkerDialog;
 use crate::FilmcraftApp;
+use craft::timeline::TimeFormat;
 use craft::timeline::interchange::MarkerKind as DialogKind;
-use craft::timeline::ui::{MarkerDialog, MarkerDialogAction, MarkerDraft, MarkerFields};
-use craft::timeline::{MarkerId, TimeFormat};
+use craft::timeline::ui::{MarkerDialogAction, MarkerDraft};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::runtime::env::Label as UiLabel;
 use filmcraft_project::{HexColor, Marker, MarkerKind};
@@ -123,33 +124,11 @@ fn open_with(app: &mut FilmcraftApp, ctx: &egui::Context, marker: &Marker, owner
     let index = markers.iter().position(|m| m.id.0 == marker.id.0);
     let has_previous = index.is_some_and(|i| i > 0);
     let has_next = index.is_some_and(|i| i + 1 < markers.len());
-    let mut colors = super::custom_colors::available(app);
-    if let Some(c) = marker.custom_color
-        && !colors.contains(&c)
-    {
-        colors.push(c);
-    }
-    let colors = colors.into_iter().map(|c| (UiLabel::from(super::custom_colors::name(app, c)), c.0)).collect();
     let format = TimeFormat::timecode(rate).drop_frame(drop);
-    let shown = craft::timeline::Marker {
-        id: MarkerId(marker.id.0),
-        start: marker.start,
-        duration: marker.duration,
-        name: marker.name.clone(),
-        comment: marker.comment.clone(),
-        color: marker_color(marker.color),
-        custom: marker.custom_color.map(|c| c.0),
-    };
-    let mut dialog = MarkerDialog::new(&shown, format)
-        .fields(MarkerFields::Review)
-        .draft(draft.unwrap_or_else(|| draft_of(marker)))
-        .custom_colors(colors)
-        .owner(UiLabel::from(title))
-        .neighbours(has_previous, has_next)
-        .link_rule(filmcraft_project::marker_web_url)
-        .automation_key("markerProperties");
+    let draft = draft.unwrap_or_else(|| draft_of(marker));
+    let mut dialog = EditMarkerDialog::new(draft, format, UiLabel::from(title), (has_previous, has_next));
     if let Some(error) = error {
-        dialog = dialog.error(UiLabel::from(error));
+        dialog.set_error(UiLabel::from(error));
     }
     let id = super::dialogs::host(ctx).with(|host| host.open(dialog));
     app.ui.marker_properties =
@@ -196,14 +175,14 @@ fn stale(app: &FilmcraftApp, held: &Held) -> Option<Option<&'static str>> {
     (markers.iter().find(|m| m.id.0 == held.marker) != Some(&held.original)).then(|| Some(tl!("Marker changed or was removed. Reopen it to continue.")))
 }
 
-/// Runs each pass: closes a dialog whose marker went stale, takes its answer, and serves its Add Color and Open Link requests.
+/// Runs each pass: closes a dialog whose marker went stale, takes its answer, and shows an Open Link that failed.
 pub(crate) fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     // `UiState::marker_properties` is `Option<Held>`.
     let Some(held) = app.ui.marker_properties.clone() else { return };
     let host = super::dialogs::host(ctx);
     let id = held.dialog;
-    let result = host.with(|h| h.take_by_id::<MarkerDialog>(id));
-    let open = host.with(|h| h.get_by_id::<MarkerDialog>(id).is_some());
+    let result = host.with(|h| h.take_by_id::<EditMarkerDialog>(id));
+    let open = host.with(|h| h.get_by_id::<EditMarkerDialog>(id).is_some());
     if let Some(reason) = stale(app, &held) {
         if let Some(reason) = reason {
             app.ui.status = reason.into();
@@ -220,16 +199,12 @@ pub(crate) fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
             app.ui.marker_properties = None;
             return;
         }
-        let wants_color = host.with(|h| h.get_mut_by_id::<MarkerDialog>(id).is_some_and(|d| d.take_add_color()));
-        if wants_color {
-            open_color(app, ctx);
-        }
         if let Some(failure) = app.ui.failed_link.as_ref() {
             host.with(|h| {
-                if let Some(dialog) = h.get_mut_by_id::<MarkerDialog>(id)
+                if let Some(dialog) = h.get_mut_by_id::<EditMarkerDialog>(id)
                     && filmcraft_project::marker_web_url(&dialog.draft_value().url).is_some_and(|address| address == failure.url)
                 {
-                    dialog.set_error(Some(UiLabel::from(failure.error.clone())));
+                    dialog.set_error(UiLabel::from(failure.error.clone()));
                 }
             });
         }
@@ -241,8 +216,8 @@ pub(crate) fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let markers = held.owner.details(app).map(|d| sorted(d.3)).unwrap_or_default();
     let index = markers.iter().position(|m| m.id.0 == held.marker);
     let neighbour = |step: isize| index.and_then(|i| i.checked_add_signed(step)).and_then(|i| markers.get(i)).cloned();
-    let previous = matches!(result.action, MarkerDialogAction::SaveAndPrevious(_));
-    match result.action {
+    let previous = matches!(result, MarkerDialogAction::SaveAndPrevious(_));
+    match result {
         MarkerDialogAction::Delete => {
             let mut p = held.owner.params();
             p["marker"] = json!(held.marker);

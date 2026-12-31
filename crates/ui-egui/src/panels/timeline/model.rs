@@ -57,11 +57,44 @@ pub(super) struct Storage {
     audio_dest: Option<TrackId>,
 }
 
+/// Whether the Timeline shows any of the sequence's caption tracks.
+pub(super) fn captions_shown(app: &FilmcraftApp) -> bool {
+    let ui = &app.session.state.timeline_ui;
+    let seq = app.session.active_sequence();
+    !ui.captions_hidden && seq.is_some_and(|seq| seq.caption_tracks.iter().any(|t| !ui.hidden_caption_tracks.contains(&t.id.0)))
+}
+
+/// Whether a captions track is missing from the Timeline: one is hidden, or the sequence has none yet.
+pub(super) fn captions_off(app: &FilmcraftApp) -> bool {
+    let ui = &app.session.state.timeline_ui;
+    let seq = app.session.active_sequence();
+    seq.is_some_and(|seq| ui.captions_hidden || seq.caption_tracks.is_empty() || seq.caption_tracks.iter().any(|t| ui.hidden_caption_tracks.contains(&t.id.0)))
+}
+
+/// Brings all of the sequence's caption tracks back, adding one if it has none.
+pub(super) fn show_captions(app: &mut FilmcraftApp) {
+    let shown: Vec<u64> = app.session.active_sequence().map_or_else(Vec::new, |seq| seq.caption_tracks.iter().map(|t| t.id.0).collect());
+    let ui = &mut app.session.state.timeline_ui;
+    ui.captions_hidden = false;
+    ui.hidden_caption_tracks.retain(|id| !shown.contains(id));
+    let none = app.session.active_sequence().is_some_and(|seq| seq.caption_tracks.is_empty());
+    if none && let Err(error) = app.session.execute("captions.newTrack", serde_json::json!({})) {
+        app.ui.status = error.to_string();
+    }
+}
+
 fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 impl Storage {
+    /// Shows marker `id` where it is being dragged to.
+    pub(super) fn drag_marker(&mut self, id: u64, start: Tick, duration: Tick) {
+        for marker in self.markers.iter_mut().filter(|marker| marker.id.0 == id) {
+            (marker.start, marker.duration) = (start, duration);
+        }
+    }
+
     /// Gathers the per-pass data of `seq` from `app`.
     pub(super) fn new(app: &FilmcraftApp, seq: &Sequence) -> Self {
         let state = &app.session.state;
@@ -85,7 +118,8 @@ impl Storage {
             .collect();
         let named = |tr: &Track, name: &str| (!tr.name.is_empty() && tr.name != name).then(|| tr.name.clone());
         let mut rows = Vec::new();
-        for (i, tr) in seq.caption_tracks.iter().enumerate().filter(|_| !state.timeline_ui.captions_hidden) {
+        let shown = |id: u64| !state.timeline_ui.captions_hidden && !state.timeline_ui.hidden_caption_tracks.contains(&id);
+        for (i, tr) in seq.caption_tracks.iter().enumerate().filter(|(_, tr)| shown(tr.id.0)) {
             rows.push(Row {
                 id: ct::TrackId(tr.id.0),
                 kind: CKind::Caption,
@@ -171,6 +205,9 @@ fn clip_names(app: &FilmcraftApp, seq: &Sequence) -> HashMap<u64, String> {
     }
     out
 }
+
+/// The stand-in row under the last audio track: the free third the audio pane scrolls into. No track has this id.
+pub(super) const FREE_ROW: u64 = u64::MAX - 0x51;
 
 /// The active sequence as the Timeline panel's model.
 pub(super) struct SequenceModel<'a> {
@@ -356,7 +393,12 @@ impl ct::TimelineModel for SequenceModel<'_> {
                         name: &row.name,
                         height: Some(self.app.track_height(if video { tv.video_track_h } else { tv.audio_track_h }, pid)),
                         depth: 0,
-                        label: tr.label.map(marker_color),
+                        // the widget washes a labelled track's lane: a track coloured from its strip asks for the wash
+                        // too, which is then repainted in that colour
+                        label: tr
+                            .label
+                            .or_else(|| self.app.session.state.timeline_ui.strip_colors.contains_key(&pid.0).then_some(Label::ALL[0]))
+                            .map(marker_color),
                         locked: kept(Part::Lock).then_some(tr.locked),
                         targeted: kept(Part::Target).then(|| self.storage.targeted.contains(&pid)),
                         sync_lock: kept(Part::SyncLock).then_some(tr.sync_lock),
@@ -371,6 +413,29 @@ impl ct::TimelineModel for SequenceModel<'_> {
                 }
             };
             out.push(info);
+        }
+        // The widget scrolls the audio pane no further than its last track: a stand-in row the height of the free
+        // third gives the pane the room the track slider counts past it. It is taken out of the rows again after.
+        let free = tv.audio_track_h / 3.0;
+        let tracks: f32 = self.seq.audio_tracks.iter().map(|track| self.app.track_height(tv.audio_track_h, track.id)).sum();
+        if tracks > 0.0 && self.app.tl.audio_room > 0.0 && tracks + free > self.app.tl.audio_room + 0.5 {
+            out.push(TrackInfo {
+                id: ct::TrackId(FREE_ROW),
+                kind: CKind::Audio,
+                name: "",
+                height: Some(free),
+                depth: 0,
+                label: None,
+                locked: None,
+                targeted: None,
+                sync_lock: None,
+                enabled: None,
+                muted: None,
+                solo: None,
+                source_patch: None,
+                actions: &[],
+                detail: None,
+            });
         }
         out
     }
@@ -459,7 +524,7 @@ impl ct::TimelineModel for SequenceModel<'_> {
 
     fn master_volume(&self) -> Option<ct::MasterVolume> {
         use filmcraft_project::mixer::{FADER_MAX_DB, FADER_MIN_DB, LANE_VOLUME, MASTER_STRIP};
-        if self.app.session.state.timeline_ui.mix_track_hidden {
+        if !self.app.session.state.timeline_ui.mix_track_shown {
             return None;
         }
         let now = self.app.session.playhead();

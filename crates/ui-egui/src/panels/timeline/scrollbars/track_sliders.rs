@@ -28,7 +28,7 @@ pub(in crate::panels::timeline) fn hidden_track_slider_settings_row(app: &mut Fi
     if !app.session.state.timeline_ui.track_slider_hidden {
         return;
     }
-    let row = MenuItem::new(tl!("Track Slider Settings")).id_salt(super::super::menus::placed_salt(ui, "track-settings")).show(ui);
+    let row = MenuItem::new(tl!("Track Slider Settings...")).id_salt(super::super::menus::placed_salt(ui, "track-settings")).show(ui);
     let rect = row.response.rect;
     app.auto.add("timeline.trackSliderSettings", rect, "Track Slider Settings");
     if row.ran {
@@ -67,6 +67,9 @@ pub(in crate::panels::timeline) fn track_slider_state_reset(ctx: &egui::Context)
 pub(in crate::panels::timeline) struct TrackSliderLayout<'a> {
     pub rect: Rect,
     pub video_area: Rect,
+    /// The caption tracks' room above `video_area`: the video slider reaches up through it, as the audio one reaches
+    /// down through the Mix row.
+    pub captions_h: f32,
     pub audio_area: Rect,
     pub tracks_area: Rect,
     /// The black line's top and bottom: both sliders end the same distance from it.
@@ -83,7 +86,21 @@ pub(in crate::panels::timeline) struct TrackSliderLayout<'a> {
 
 /// Draw and handle both side track sliders in the Timeline's track pane.
 pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui: &mut egui::Ui, layout: TrackSliderLayout<'_>, t: &Tokens) -> bool {
-    let TrackSliderLayout { rect, video_area, audio_area, tracks_area, band, video_rows, audio_rows, min_v, min_a, bar_top, side_left, tracks_hidden } = layout;
+    let TrackSliderLayout {
+        rect,
+        video_area,
+        captions_h,
+        audio_area,
+        tracks_area,
+        band,
+        video_rows,
+        audio_rows,
+        min_v,
+        min_a,
+        bar_top,
+        side_left,
+        tracks_hidden,
+    } = layout;
     app.tl.track_slider_dragging = false;
     let mut on_side = false;
     if !tracks_hidden {
@@ -118,8 +135,8 @@ pub(in crate::panels::timeline) fn draw_track_sliders(app: &mut FilmcraftApp, ui
         // Extend both sliders outward by half the Mix strip height. The pair stays centered
         // around the A/V divider, and the audio slider reaches through the Mix/master row.
         // none with the Mix row hidden: the sliders then end as far from the black line as each other
-        let outer_extension = if app.session.state.timeline_ui.mix_track_hidden { 0.0 } else { super::super::MASTER_H };
-        let vbar = Rect::from_min_max(pos2(sx0, video_area.min.y + outer - outer_extension), pos2(sx1, band.0));
+        let outer_extension = if app.session.state.timeline_ui.mix_track_shown { super::super::MASTER_H } else { 0.0 };
+        let vbar = Rect::from_min_max(pos2(sx0, video_area.min.y - captions_h + outer - outer_extension), pos2(sx1, band.0));
         let abar = Rect::from_min_max(pos2(sx0, band.1), pos2(sx1, tracks_area.max.y - outer));
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique("timeline-track-slider-video-rect"), vbar);
@@ -527,7 +544,9 @@ fn resize_track_edge(
         }
         rows.height_between(from, to, span).map_or(min_height, |height| height.max(min_height))
     });
-    let room = if !decouple {
+    // An edge dragged beside a held view edge places the thumb from the view it makes, so the rail beyond the thumb's
+    // other end does not limit it: that limit stopped the drag short of the last track.
+    let room = if !decouple || anchor.is_some() {
         bar_h
     } else if state.mode == 1 {
         state.fixed - bar.min.y
@@ -578,8 +597,11 @@ fn resize_track_edge(
         let q = rows.position(edge, height);
         if q.is_finite() {
             let q_delta = last_snap_q.map_or(0.0, |previous| q - previous);
+            // with no line held yet, the edge never jumps back to one behind the way it is being dragged
+            let behind = |line: f32| snap_detent.is_none() && last_snap_q.is_some_and(|from| (line - from).abs() > 0.05 && (line - from) * (q - from) <= 0.0);
             if let Some((snapped, detent)) =
                 snap_edge_height(q, min_height, max_height, a, window_h, offset, outer, video_outer_edge, audio_outer_edge, rows, q_delta, snap_detent)
+                    .filter(|(_, line)| !behind(*line))
             {
                 // Keep the content boundary on its exact detent even if its ideal thumb is a
                 // fraction longer than the currently captured rail room. The active thumb is
@@ -972,7 +994,9 @@ pub(in crate::panels::timeline) fn vertical_scrollbar(
         let view_anchor = (decouple && matches!(mode, 1 | 2))
             .then(|| capture_fixed_view_anchor(rows, *value, window_h, *track_h, outer, if !invert { 2.0 } else { 1.25 }))
             .flatten();
-        let last_snap_q = view_anchor.map(|(_, _, edge)| rows.position(if edge { window_h + *value + 1.0 } else { *value - 1.0 }, *track_h));
+        // where the dragged edge of the view stands, measured as `resize_track_edge` measures it
+        let past = if !invert && mode == 2 { 2.0 } else { 1.0 };
+        let last_snap_q = view_anchor.map(|(_, _, edge)| rows.position(if edge { window_h + *value + past } else { *value - 1.0 }, *track_h));
         resize = Some(TrackResizeState { mode, fixed, center: thumb.center().y, free_len: h, grab_offset, view_anchor, snap_detent: None, last_snap_q });
         if let Some(state) = resize {
             ui.data_mut(|d| d.insert_temp(resize_key, state));

@@ -818,7 +818,8 @@ fn a_right_click_anywhere_on_the_timeline_opens_the_menu() {
                     }
                 }
             }
-            if hidden {
+            // the ruler's and the headers' menus leave the sliders' rows to the tracks' area
+            if hidden && place != "the ruler" && !place.ends_with("track's header") {
                 for id in ["timeline.zoomBarSettings", "timeline.unhideZoomBar", "timeline.trackSliderSettings", "timeline.unhideTrackSlider"] {
                     if !has(id) {
                         failures.push(format!("a right click on {place} ({at:?}) {state} opened no row {id}"));
@@ -1091,6 +1092,103 @@ fn every_slider_keeps_up_with_a_dragged_end() {
         reports.push(report);
     }
     assert!(failures.is_empty(), "a slider does not keep up with the drag:\n{}\n\nall three:\n{}", failures.join("\n"), reports.join("\n"));
+}
+
+/// Zooming all the way in with an end circle of a slider and then out again with the same circle must move both sides of
+/// what is shown, by the same amount: for the Timeline's slider, the one under the viewport and Effect Controls', with
+/// Playhead Centering as it comes (on) and the playhead in the middle, far from both ends.
+#[test]
+fn zooming_all_the_way_in_then_out_moves_both_sides_of_every_slider() {
+    let mut failures = Vec::new();
+    for host in ["timeline.zoomBar", "program.zoomBar", "effectControls.zoomBar"] {
+        let mut d = Driver::tall_window(false, false);
+        if host != "timeline.zoomBar" {
+            d.ok("ui.set", json!({"workspace": "Effects"}));
+        }
+        // the playhead goes to the middle of what the slider spans, so that neither end holds a side back
+        let (middle_of_sequence, clip, middle_of_clip) = {
+            let app = d.app();
+            let seq = app.session.active_sequence().expect("the demo's sequence");
+            let item = &seq.video_tracks[0].items[0];
+            (seq.duration().seconds() / 2.0, item.id.0, item.start.seconds() + item.duration.seconds() / 2.0)
+        };
+        if host == "effectControls.zoomBar" {
+            d.exec("timeline.select", json!({"clips": [clip]}));
+            d.exec("playhead.set", json!({"seconds": middle_of_clip}));
+        } else {
+            d.exec("playhead.set", json!({"seconds": middle_of_sequence}));
+        }
+        // where what is shown begins and ends: seconds for the Timeline, shares of the whole for the others
+        let shown = |d: &mut Driver| -> [f64; 2] {
+            let app = d.app();
+            match host {
+                "timeline.zoomBar" => {
+                    let view = &app.ui.timeline;
+                    [view.target_scroll, view.target_scroll + f64::from(app.last_timeline_width) / view.target_pps]
+                }
+                "program.zoomBar" => app.ui.program.time_zoom.unwrap_or([0.0, 1.0]),
+                _ => app.ui.effect_controls_zoom.unwrap_or([0.0, 1.0]),
+            }
+        };
+        for right_end in [false, true] {
+            let place = format!("{host}, {} circle", if right_end { "right" } else { "left" });
+            match host {
+                "timeline.zoomBar" => {
+                    d.ok("ui.set", json!({"timeline": {"pps": 0.0001, "scroll": 0.0}}));
+                }
+                "program.zoomBar" => d.app().ui.program.time_zoom = None,
+                _ => d.app().ui.effect_controls_zoom = None,
+            }
+            d.frames(20);
+            let outwards = if right_end { 1.0 } else { -1.0 };
+            let circle = |thumb: Rect| pos2(if right_end { thumb.max.x - 3.0 } else { thumb.min.x + 3.0 }, thumb.center().y);
+            let drag = |d: &mut Driver, to: Pos2| {
+                d.harness.input_mut().events.push(egui::Event::PointerMoved(to));
+                d.pointer = to;
+                d.frames(2);
+            };
+
+            // all the way in: the circle is dragged inwards across the whole track
+            let track = d.rect(&format!("{host}.track"));
+            let at = circle(d.rect(host));
+            let whole = shown(&mut d);
+            d.press(at);
+            for step in 1..=20 {
+                drag(&mut d, pos2(at.x - outwards * track.width() * step as f32 / 20.0, at.y));
+            }
+            d.release(d.pointer);
+            d.frames(20);
+            let closest = shown(&mut d);
+            if closest[1] - closest[0] > (whole[1] - whole[0]) * 0.5 {
+                failures.push(format!("{place}: dragging it inwards did not zoom in: {whole:?} -> {closest:?}"));
+                continue;
+            }
+
+            // and out again
+            let at = circle(d.rect(host));
+            d.press(at);
+            for step in 1..=6 {
+                drag(&mut d, pos2(at.x + outwards * track.width() * 0.03 * step as f32, at.y));
+                let now = shown(&mut d);
+                let (left, right) = (now[0] - closest[0], now[1] - closest[1]);
+                let grown = (now[1] - now[0]) - (closest[1] - closest[0]);
+                if grown <= 0.0 {
+                    failures.push(format!("{place}, step {step} outwards: nothing zoomed out: {closest:?} -> {now:?}"));
+                    break;
+                }
+                if (left + right).abs() > grown * 0.05 {
+                    failures.push(format!(
+                        "{place}, step {step} outwards: the shown part grew by {grown:.4}, its left side moving {:.4} and its right side {:.4} (half each expected)",
+                        -left, right
+                    ));
+                    break;
+                }
+            }
+            d.release(d.pointer);
+            d.frames(20);
+        }
+    }
+    assert!(failures.is_empty(), "{} of 6 zooms did not move both sides alike:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// The demo project with its first video clip selected and Effect Controls showing, in a window `size` big.

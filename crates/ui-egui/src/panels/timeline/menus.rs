@@ -6,6 +6,8 @@ use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
+mod marker_popup;
+
 use super::FilmcraftApp;
 use super::model::track_label;
 use crate::i18n::{I18N, lang};
@@ -18,11 +20,20 @@ pub struct TimelineMenus {
     target: Option<MenuTarget>,
     anchor: Anchor,
     open: bool,
+    /// The frame the menu was first drawn in.
+    since: Option<u64>,
 }
 
 impl Default for TimelineMenus {
     fn default() -> Self {
-        Self { target: None, anchor: Anchor::Pointer, open: false }
+        Self { target: None, anchor: Anchor::Pointer, open: false, since: None }
+    }
+}
+
+impl TimelineMenus {
+    /// A menu about `target`, to open at `anchor`.
+    fn opened(target: MenuTarget, anchor: Anchor) -> Self {
+        Self { target: Some(target), anchor, open: true, since: None }
     }
 }
 
@@ -57,7 +68,10 @@ pub enum MenuTarget {
 pub fn request(app: &mut FilmcraftApp, edit: &TimelineEdit) {
     let (target, anchor, pointer) = match edit {
         TimelineEdit::ContextMenu { track, target, anchor, pointer, .. } => {
-            let track = track.map(|t| TrackId(t.0));
+            // the stand-in row under the last audio track is no track: a click there is one on the room past them
+            let past = track.is_some_and(|t| t.0 == super::model::FREE_ROW);
+            let track = track.filter(|_| !past).map(|t| TrackId(t.0));
+            let target = if past { &None } else { target };
             // Away from every track and header (the room under the last track) the click is on the time area: the
             // Timeline's menu, not the header column's.
             let in_time_area = track.is_none() && pointer.is_some_and(|p| app.tl.layout.as_ref().is_some_and(|l| l.content.contains(p)));
@@ -79,35 +93,35 @@ pub fn request(app: &mut FilmcraftApp, edit: &TimelineEdit) {
         Some(point) => Anchor::Point(point),
         None => Anchor::Rect(anchor),
     };
-    app.tl.menus = TimelineMenus { target: Some(target), anchor, open: true };
+    app.tl.menus = TimelineMenus::opened(target, anchor);
 }
 
 /// Opens the Timeline's menu (the clip menu, its rows off, with the hidden sliders' rows under it) at `point`: for a
 /// click on the black line, where the widget's own divider handle takes the click and asks for no menu.
 pub fn open_room_menu(app: &mut FilmcraftApp, point: egui::Pos2) {
-    app.tl.menus = TimelineMenus { target: Some(MenuTarget::Clip(None)), anchor: Anchor::Point(point), open: true };
+    app.tl.menus = TimelineMenus::opened(MenuTarget::Clip(None), Anchor::Point(point));
 }
 
 /// Opens the ruler's menu at `point`: for a click on the Work Area Bar's band, which takes the click from the widget.
 pub fn open_ruler_menu(app: &mut FilmcraftApp, point: egui::Pos2) {
-    app.tl.menus = TimelineMenus { target: Some(MenuTarget::Ruler), anchor: Anchor::Point(point), open: true };
+    app.tl.menus = TimelineMenus::opened(MenuTarget::Ruler, Anchor::Point(point));
 }
 
 /// Opens `marker`'s menu at `point`, with the playhead moved to it: for the compact pins, which FilmCraft draws itself.
 pub(super) fn open_marker_menu(app: &mut FilmcraftApp, marker: MarkerId, start: Tick, point: egui::Pos2) {
     // Clear Selected Marker looks for the marker under the playhead (#695).
     app.session.set_playhead(start.max(Tick::ZERO));
-    app.tl.menus = TimelineMenus { target: Some(MenuTarget::Marker(marker)), anchor: Anchor::Point(point), open: true };
+    app.tl.menus = TimelineMenus::opened(MenuTarget::Marker(marker), Anchor::Point(point));
 }
 
 /// Opens the menu of `track`'s header, or of the header column, at `point`: for a click on the column FilmCraft draws.
 pub fn open_track_menu(app: &mut FilmcraftApp, track: Option<TrackId>, point: egui::Pos2) {
-    app.tl.menus = TimelineMenus { target: Some(MenuTarget::Track(track)), anchor: Anchor::Point(point), open: true };
+    app.tl.menus = TimelineMenus::opened(MenuTarget::Track(track), Anchor::Point(point));
 }
 
 /// Opens the Mix row's menu at `point`: Hide Track, with the hidden rows under it.
 pub fn open_mix_menu(app: &mut FilmcraftApp, point: egui::Pos2) {
-    app.tl.menus = TimelineMenus { target: Some(MenuTarget::MixTrack), anchor: Anchor::Point(point), open: true };
+    app.tl.menus = TimelineMenus::opened(MenuTarget::MixTrack, Anchor::Point(point));
 }
 
 /// The menu a secondary click on `target` opens, after the selection steps the click implies; `None` when the click
@@ -117,7 +131,11 @@ fn context_target(app: &mut FilmcraftApp, track: Option<TrackId>, target: Option
     // Where no menu opens by itself (an empty stretch of a track, past the last clip, empty room) the Timeline's menu
     // still opens, so a right click works anywhere on the Timeline: the clip menu with its rows disabled, as the room
     // offers it, and the hidden sliders' rows under it while a slider is hidden.
-    let empty_stretch = |_: &FilmcraftApp| Some(MenuTarget::Clip(None));
+    // A captions track has its own short menu there, as the Mix row does.
+    let empty_stretch = |app: &FilmcraftApp| match track.filter(|id| caption_track(app, *id).is_some()) {
+        Some(captions) => Some(MenuTarget::Track(Some(captions))),
+        None => Some(MenuTarget::Clip(None)),
+    };
     match target {
         ContextTarget::Clip(clip) => Some(clip_target(app, ClipId(clip.0))),
         ContextTarget::Edge { clip, edge, kind, .. } => {
@@ -177,13 +195,20 @@ fn edit_point_at(app: &FilmcraftApp, clip: ClipId, edge: filmcraft_edit::Edge) -
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, response: &egui::Response) {
     let Some(target) = app.tl.menus.target.clone() else { return };
     let anchor = app.tl.menus.anchor.clone();
+    if let MenuTarget::Marker(marker) = target {
+        let since = *app.tl.menus.since.get_or_insert(ui.ctx().cumulative_frame_nr());
+        if !marker_popup::show(app, ui, marker, &anchor, since) {
+            app.tl.menus = TimelineMenus::default();
+            super::scrollbars::close_color_picker(ui.ctx());
+        }
+        return;
+    }
     let mut open = app.tl.menus.open;
     let nodes = if open { nodes_for(app, &target) } else { Vec::new() };
-    // An audio track's header also picks the keyframes its lane shows.
-    let lanes_of = match target {
-        MenuTarget::Track(Some(track)) => {
-            app.session.active_sequence().filter(|q| q.audio_tracks.iter().any(|t| t.id == track)).and_then(|q| Some((track, track_label(q, track)?)))
-        }
+    // the header column's menus end in Customize..., which the time area's do not offer
+    let on_header = !matches!(anchor, Anchor::Point(point) if app.tl.layout.as_ref().is_some_and(|l| l.content.contains(point)));
+    let captions = match target {
+        MenuTarget::Track(Some(track)) => caption_track(app, track),
         _ => None,
     };
     // A context menu (its rows show no shortcut in FilmCraft) the Timeline's own requests open and place. It is built
@@ -200,11 +225,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, response: &egui::Response
             let to = ui.painter().add(egui::Shape::Noop);
             colour_rows(app, ui, from, to);
         }
-        if let Some((track, label)) = &lanes_of {
-            ui.separator();
-            let key = format!("timeline.track.{label}.menu.showKeyframes");
-            Menu::submenu_row_keyed(ui, tl!("Show Keyframes"), key, true, None, |ui, _| crate::panels::timeline_automation::header_menu(app, ui, *track));
-        }
         let mix = target == MenuTarget::MixTrack;
         if mix {
             let row = MenuItem::new(tl!("Hide Track")).id_salt(placed_salt(ui, "mix-hide")).show(ui);
@@ -215,25 +235,36 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, response: &egui::Response
                 ui.close();
             }
         }
+        if let Some(caption) = &captions {
+            caption_rows(app, ui, caption);
+        }
         if target == MenuTarget::Ruler {
             super::ruler_markers::remember_menu_width(ui);
         }
-        // every Timeline context menu offers the hidden sliders' rows, wherever it was opened
-        hidden_slider_rows(app, ui, mix || !nodes.is_empty());
-        // at the very bottom of the header column's menus, under a line of its own
-        if matches!(target, MenuTarget::Track(_) | MenuTarget::MixTrack) {
-            ui.separator();
-            let row = MenuItem::new(tl!("Customize...")).id_salt(placed_salt(ui, "headers-customize")).show(ui);
-            app.auto.add("timeline.headers.menu.customize", row.response.rect, "Customize");
-            if row.ran {
-                app.tl.headers.customize = true;
-                ui.close();
-            }
-        }
+        // every Timeline context menu offers the hidden parts' rows that belong to where it was opened
+        let offered = match target {
+            MenuTarget::Ruler => HiddenRows::Ruler,
+            MenuTarget::Track(_) | MenuTarget::MixTrack if on_header => HiddenRows::Header,
+            _ => HiddenRows::All,
+        };
+        let on_column = on_header && matches!(target, MenuTarget::Track(_) | MenuTarget::MixTrack);
+        hidden_rows(app, ui, offered, mix || captions.is_some() || !nodes.is_empty(), on_column);
     });
     app.tl.menus.open = open;
     if !open {
         app.tl.menus.target = None;
+    }
+}
+
+/// The way to the Customize window: in the header column's menus, and in every Timeline menu while the column is
+/// `gone`, when it is the way to bring the column back.
+fn customize_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, gone: bool) {
+    let label = if gone { tl!("Customize Track Headings...") } else { tl!("Customize...") };
+    let row = MenuItem::new(label).id_salt(placed_salt(ui, "headers-customize")).show(ui);
+    app.auto.add("timeline.headers.menu.customize", row.response.rect, "Customize");
+    if row.ran {
+        app.tl.headers.customize = true;
+        ui.close();
     }
 }
 
@@ -244,7 +275,7 @@ fn nodes_for(app: &FilmcraftApp, target: &MenuTarget) -> Vec<Node> {
         MenuTarget::Gap => gap_nodes(app),
         MenuTarget::MixTrack => Vec::new(),
         MenuTarget::Ruler => ruler_nodes(app),
-        MenuTarget::Marker(marker) => marker_nodes(app, *marker),
+        MenuTarget::Marker(_) => Vec::new(),
         MenuTarget::Track(track) => track_menu(app, *track),
         MenuTarget::Key { line, at } => key_nodes(app, *line, *at),
     }
@@ -374,8 +405,7 @@ fn clip_nodes(app: &FilmcraftApp, clip: Option<ClipId>) -> Vec<Node> {
     separated(groups)
 }
 
-/// Nest’s colour in the clip menu. Unlink and Link take those of the Hide Slider and Unhide Slider rows.
-const NEST: egui::Color32 = egui::Color32::from_rgb(0x3d, 0x4a, 0x00);
+/// Unlink’s colour in the clip menu, that of the Hide Slider row. Link and Nest take that of Unhide Slider.
 const UNLINK: egui::Color32 = egui::Color32::from_rgb(0xf8, 0x7e, 0x7a);
 
 /// Writes Nest and Unlink or Link of the clip menu just drawn (its shapes are those between `from` and `to`) in their
@@ -385,15 +415,16 @@ fn colour_rows(app: &FilmcraftApp, ui: &egui::Ui, from: egui::layers::ShapeIdx, 
     if selection.is_empty() {
         return;
     }
+    let unhide = super::Tokens::for_dark(app.ui.dark).accent;
     let mut colours = Vec::new();
     if app.session.is_enabled("clip.nest") {
-        colours.push((I18N.t(lang(), "Nest…").to_string(), NEST));
+        colours.push((I18N.t(lang(), "Nest…").to_string(), unhide));
     }
     if app.session.is_enabled("clip.link") {
         if filmcraft_engine::commands::link_unlinks(&app.session, selection) {
             colours.push((tl!("Unlink").to_string(), UNLINK));
         } else {
-            colours.push((I18N.t(lang(), "Link").to_string(), super::Tokens::for_dark(app.ui.dark).accent));
+            colours.push((I18N.t(lang(), "Link").to_string(), unhide));
         }
     }
     let layer = ui.layer_id();
@@ -554,32 +585,13 @@ fn ruler_nodes(app: &FilmcraftApp) -> Vec<Node> {
     separated(groups)
 }
 
-/// The menu of a right-clicked Timeline marker (automation ids `timeline.markerMenu.<command>`);
-/// the marker is under the playhead, where Clear Selected Marker looks for it (#695).
-fn marker_nodes(app: &FilmcraftApp, marker: MarkerId) -> Vec<Node> {
-    let marker = app.session.active_sequence().and_then(|q| q.markers.iter().find(|m| m.id == marker));
-    let owned = match (marker, crate::panels::marker_properties::Owner::current(app, false)) {
-        (Some(marker), Some(owner)) => crate::panels::marker_menu::owned_nodes(app, marker, owner, "timeline.markerMenu"),
-        _ => Vec::new(),
-    };
-    let clear = [("Clear Selected Marker", "markers.clearCurrent"), ("Clear Markers", "markers.clearAll")]
-        .into_iter()
-        .map(|(label, cmd)| {
-            Node::from(
-                Item::new(CommandRef::with_params(cmd, json!({"target": "program"})), I18N.t(lang(), label).to_string())
-                    .key(format!("timeline.markerMenu.{cmd}")),
-            )
-        })
-        .collect();
-    if owned.is_empty() { clear } else { separated(vec![owned, clear]) }
-}
-
 /// The menu of a right-clicked track header: add or delete tracks here, or through the dialogs of
 /// Sequence ▸ Add Tracks… / Delete Tracks… (#1117). With no track (the header column's room) only the dialogs.
 /// Automation ids `timeline.track.<V1|A1…>.menu.<item>`, or `timeline.tracks.menu.<item>` with no track.
 fn track_menu(app: &FilmcraftApp, track: Option<TrackId>) -> Vec<Node> {
-    if let Some(nodes) = track.and_then(|id| caption_track_menu(app, id)) {
-        return nodes;
+    // a captions track's menu has rows of its own, which change the view and run no command
+    if track.is_some_and(|id| caption_track(app, id).is_some()) {
+        return Vec::new();
     }
     let placed = track.and_then(|id| {
         let seq = app.session.active_sequence()?;
@@ -612,24 +624,49 @@ fn track_menu(app: &FilmcraftApp, track: Option<TrackId>) -> Vec<Node> {
     separated(vec![add, delete])
 }
 
-/// The menu of a caption track's header: delete this track, or every empty caption track (greyed out while none is
-/// empty). `None` when `track` is no caption track.
-fn caption_track_menu(app: &FilmcraftApp, track: TrackId) -> Option<Vec<Node>> {
+/// A captions track as its menu needs it: its id, its label (`C1`) and the ids of the sequence's empty caption
+/// tracks.
+struct CaptionTrack {
+    track: TrackId,
+    label: String,
+    empty: Vec<u64>,
+}
+
+/// The captions track `track`; `None` when it is none.
+fn caption_track(app: &FilmcraftApp, track: TrackId) -> Option<CaptionTrack> {
     let seq = app.session.active_sequence()?;
     let at = seq.caption_tracks.iter().position(|t| t.id == track)?;
-    let label = format!("C{}", at + 1);
-    let any_empty = seq.caption_tracks.iter().any(|t| t.captions.is_empty());
-    let item = |key: &str, text: &str, command: &str, params: serde_json::Value, enabled: bool| {
-        Node::from(
-            Item::new(CommandRef::with_params(command, params), I18N.t(lang(), text).to_string())
-                .enabled(enabled && app.session.is_enabled(command))
-                .key(format!("timeline.captionTrack.{label}.menu.{key}")),
-        )
-    };
-    Some(vec![
-        item("delete", "Delete Caption Track", "captions.deleteTrack", json!({"track": track.0}), true),
-        item("deleteEmpty", "Delete Empty Caption Tracks", "sequence.deleteTracks", json!({"captions": "empty"}), any_empty),
-    ])
+    let hidden = &app.session.state.timeline_ui.hidden_caption_tracks;
+    let empty = seq.caption_tracks.iter().filter(|t| t.captions.is_empty() && !hidden.contains(&t.id.0)).map(|t| t.id.0).collect();
+    Some(CaptionTrack { track, label: format!("C{}", at + 1), empty })
+}
+
+/// Takes the caption tracks `tracks` off the Timeline; the sequence keeps them.
+fn hide_captions(app: &mut FilmcraftApp, tracks: &[u64]) {
+    let hidden = &mut app.session.state.timeline_ui.hidden_caption_tracks;
+    for track in tracks {
+        if !hidden.contains(track) {
+            hidden.push(*track);
+        }
+    }
+    app.session.project_view_changed();
+}
+
+/// Hide Track and Hide Empty Tracks (greyed out while no shown track is empty) of a captions track's menu.
+fn caption_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, caption: &CaptionTrack) {
+    let label = &caption.label;
+    let row = MenuItem::new(tl!("Hide Track")).id_salt(placed_salt(ui, "caption-hide")).show(ui);
+    app.auto.add(&format!("timeline.captionTrack.{label}.menu.hide"), row.response.rect, "Hide Track");
+    if row.ran {
+        hide_captions(app, &[caption.track.0]);
+        ui.close();
+    }
+    let row = MenuItem::new(tl!("Hide Empty Tracks")).id_salt(placed_salt(ui, "caption-hide-empty")).enabled(!caption.empty.is_empty()).show(ui);
+    app.auto.add(&format!("timeline.captionTrack.{label}.menu.hideEmpty"), row.response.rect, "Hide Empty Tracks");
+    if row.ran {
+        hide_captions(app, &caption.empty);
+        ui.close();
+    }
 }
 
 /// The menu of a right-clicked gap: Ripple Delete closes it, greyed out with the reason as its tooltip when the gap
@@ -644,10 +681,15 @@ fn gap_nodes(app: &FilmcraftApp) -> Vec<Node> {
     })]
 }
 
-/// Timeline Slider Settings, Track Slider Settings and the Unhide rows: the Timeline menus' last rows under a divider,
-/// each only while its own sliders are hidden.
-fn hidden_slider_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, below_rows: bool) {
-    hidden_slider_rows_in(app, ui, below_rows);
+/// Which of the hidden parts' rows a Timeline menu offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HiddenRows {
+    /// The sliders' rows and every Unhide row: the menus of the tracks' area.
+    All,
+    /// Unhide Timer, Unhide Mix Track and Unhide Captions Track: the track headers' menus.
+    Header,
+    /// Unhide Timer alone: the ruler's menus.
+    Ruler,
 }
 
 /// The id salt of a row of the hidden sliders' rows. The menu draws its rows once to measure them and once to show them,
@@ -660,24 +702,32 @@ pub(in crate::panels::timeline) fn placed_salt(ui: &egui::Ui, tag: &'static str)
 
 /// Hide or bring back the Mix row of the Timeline.
 fn set_mix_hidden(app: &mut FilmcraftApp, hidden: bool) {
-    app.session.state.timeline_ui.mix_track_hidden = hidden;
+    app.session.state.timeline_ui.set_mix_track_shown(!hidden);
     app.session.project_view_changed();
 }
 
-fn hidden_slider_rows_in(app: &mut FilmcraftApp, ui: &mut egui::Ui, below_rows: bool) {
+/// The Timeline menus' last rows under a divider: Timeline Slider Settings, Track Slider Settings and the Unhide rows,
+/// each only while its own part is hidden and where `offered` has it, and Customize (`on_column`: in the header column's
+/// menus, also while the column shows). Customize stands under the sliders' settings in the tracks' area, else last.
+fn hidden_rows(app: &mut FilmcraftApp, ui: &mut egui::Ui, offered: HiddenRows, below_rows: bool, on_column: bool) {
     let ctx = ui.ctx().clone();
-    let unhide_bar = app.session.state.timeline_ui.zoom_bar_hidden;
-    let unhide_tracks = app.session.state.timeline_ui.track_slider_hidden;
+    let sliders = offered == HiddenRows::All;
+    let unhide_bar = sliders && app.session.state.timeline_ui.zoom_bar_hidden;
+    let unhide_tracks = sliders && app.session.state.timeline_ui.track_slider_hidden;
     let unhide_timer = super::scrollbars::timer_hidden(app, super::scrollbars::TimerHost::Timeline);
-    let unhide_mix = app.session.state.timeline_ui.mix_track_hidden;
-    if !(unhide_bar || unhide_tracks || unhide_timer || unhide_mix) {
+    let tracks = &app.session.state.timeline_ui;
+    let unhide_mix = offered != HiddenRows::Ruler && tracks.mix_track_hidden && !tracks.mix_track_shown;
+    let unhide_captions = offered != HiddenRows::Ruler && super::model::captions_off(app);
+    let gone = super::headers::gone(app);
+    let customize = gone || on_column;
+    if !(unhide_bar || unhide_tracks || unhide_timer || unhide_mix || unhide_captions || customize) {
         return;
     }
     if below_rows {
         ui.separator();
     }
     if unhide_bar {
-        let row = MenuItem::new(tl!("Timeline Slider Settings")).id_salt(placed_salt(ui, "zoom-settings")).show(ui);
+        let row = MenuItem::new(tl!("Timeline Slider Settings...")).id_salt(placed_salt(ui, "zoom-settings")).show(ui);
         let r = row.response.clone();
         app.auto.add("timeline.zoomBarSettings", r.rect, "Timeline Slider Settings");
         if row.ran {
@@ -689,7 +739,12 @@ fn hidden_slider_rows_in(app: &mut FilmcraftApp, ui: &mut egui::Ui, below_rows: 
             ui.close();
         }
     }
-    super::scrollbars::hidden_track_slider_settings_row(app, ui, &ctx);
+    if unhide_tracks {
+        super::scrollbars::hidden_track_slider_settings_row(app, ui, &ctx);
+    }
+    if customize && offered == HiddenRows::All {
+        customize_row(app, ui, gone);
+    }
     if unhide_bar {
         let row = MenuItem::new(tl!("Unhide Timeline Slider")).id_salt(placed_salt(ui, "zoom-unhide")).show(ui);
         app.auto.add("timeline.unhideZoomBar", row.response.rect, "Unhide Timeline Slider");
@@ -698,7 +753,9 @@ fn hidden_slider_rows_in(app: &mut FilmcraftApp, ui: &mut egui::Ui, below_rows: 
             ui.close();
         }
     }
-    super::scrollbars::hidden_track_slider_unhide_row(app, ui, &ctx);
+    if unhide_tracks {
+        super::scrollbars::hidden_track_slider_unhide_row(app, ui, &ctx);
+    }
     if unhide_timer {
         let row = MenuItem::new(tl!("Unhide Timer")).id_salt(placed_salt(ui, "timer-unhide")).show(ui);
         app.auto.add("timeline.unhideTimer", row.response.rect, "Unhide Timer");
@@ -714,5 +771,17 @@ fn hidden_slider_rows_in(app: &mut FilmcraftApp, ui: &mut egui::Ui, below_rows: 
             set_mix_hidden(app, false);
             ui.close();
         }
+    }
+    if unhide_captions {
+        let row = MenuItem::new(tl!("Unhide Captions Track")).id_salt(placed_salt(ui, "captions-unhide")).show(ui);
+        app.auto.add("timeline.unhideCaptionsTrack", row.response.rect, "Unhide Captions Track");
+        if row.ran {
+            super::model::show_captions(app);
+            app.session.project_view_changed();
+            ui.close();
+        }
+    }
+    if customize && offered != HiddenRows::All {
+        customize_row(app, ui, gone);
     }
 }

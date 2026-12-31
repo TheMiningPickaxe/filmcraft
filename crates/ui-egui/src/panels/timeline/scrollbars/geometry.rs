@@ -51,10 +51,13 @@ pub(crate) fn reveal_playhead(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The least the Maximum Zoom Level can be set to in any unit: a few audio samples.
+pub(super) const LEAST_VIEW_SECS: f64 = 0.000_125;
+
 /// The sharpest zoom: `min_view_secs` seconds (the Maximum Zoom Level setting — 0.4 s = 24 frames
 /// at 60 fps by default) fill the whole view width.
 pub fn max_pps(width: f32, min_view_secs: f64) -> f64 {
-    let min_view = if min_view_secs.is_finite() && min_view_secs > 0.0 { min_view_secs.clamp(0.05, 3.0) } else { 0.4 };
+    let min_view = if min_view_secs.is_finite() && min_view_secs > 0.0 { min_view_secs.clamp(LEAST_VIEW_SECS, 3.0) } else { 0.4 };
     width.max(1.0) as f64 / min_view
 }
 

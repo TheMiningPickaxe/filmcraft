@@ -84,8 +84,8 @@ pub use track::{
     AudioChannels, FieldOptions, FieldProcessing, Marker, MarkerKind, TimeInterpolation, Track, TrackItem, TrackKind, Transition, TransitionAlign,
 };
 pub use view::{
-    DEFAULT_KEYFRAME_COLORS, MAX_KEYFRAME_COLORS, MAX_LUT_TEXT_BYTES, ProjectLut, ProjectView, ScriptTabsView, SequenceView, TabLabel, TimeUnits, TimelineUiSettings,
-    normalize_hex_color,
+    DEFAULT_KEYFRAME_COLORS, MAX_KEYFRAME_COLORS, MAX_LUT_TEXT_BYTES, MaxZoom, ProjectLut, ProjectView, ScriptTabsView, SequenceView, StripColor, TabLabel, TimeUnits,
+    TimelineUiSettings, normalize_hex_color,
 };
 id_type!(ItemId);
 id_type!(BinId);

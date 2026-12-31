@@ -33,6 +33,8 @@ pub struct HotNumberOptions<'a> {
     pub decimals: usize,
     /// Unit text drawn after the value and stripped from typed expressions.
     pub suffix: &'a str,
+    /// Leaves off the zeros at the end of the decimals: 0.125 and 50 rather than 50.000.
+    pub trim_zeros: bool,
     /// Theme tokens for the hot-text colours.
     pub tokens: &'a Tokens,
 }
@@ -40,8 +42,20 @@ pub struct HotNumberOptions<'a> {
 impl<'a> HotNumberOptions<'a> {
     /// Const constructor grouping speed, range, decimals, suffix and theme tokens; it performs no validation.
     pub const fn new(speed: f64, range: (f64, f64), decimals: usize, suffix: &'a str, tokens: &'a Tokens) -> Self {
-        Self { speed, range, decimals, suffix, tokens }
+        Self { speed, range, decimals, suffix, trim_zeros: false, tokens }
     }
+
+    /// Sets [`Self::trim_zeros`].
+    pub const fn trimmed(mut self) -> Self {
+        self.trim_zeros = true;
+        self
+    }
+}
+
+/// `value` to `decimals` places, without the zeros at their end when `trim_zeros` is set.
+fn number(value: f64, decimals: usize, trim_zeros: bool) -> String {
+    let text = format!("{value:.decimals$}");
+    if trim_zeros && text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }
 
 /// Premiere "hot text": a blue number you drag horizontally to scrub, click to type a number or a calculation. The text editor accepts only digits and one decimal point while typing.
@@ -230,8 +244,8 @@ fn arrows_start_from_the_end(ui: &Ui, edit_id: egui::Id, text: &str) {
 
 /// The painted, draggable value shown while the field is not in text-edit mode.
 fn hot_number_display(ui: &mut Ui, id: egui::Id, value: f64, options: HotNumberOptions<'_>) -> (Response, Option<f64>) {
-    let HotNumberOptions { speed, range, decimals, suffix, tokens: t } = options;
-    let text = format!("{value:.decimals$}{suffix}");
+    let HotNumberOptions { speed, range, decimals, suffix, trim_zeros, tokens: t } = options;
+    let text = format!("{}{suffix}", number(value, decimals, trim_zeros));
     let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(4.0, 4.0), Sense::click_and_drag());
     let col = if resp.hovered() || resp.dragged() { t.accent_hover } else { t.hot_text };
@@ -252,7 +266,7 @@ fn hot_number_display(ui: &mut Ui, id: egui::Id, value: f64, options: HotNumberO
     }
     if resp.clicked() {
         ui.data_mut(|d| {
-            d.insert_temp(id.with("editing"), format!("{value:.decimals$}"));
+            d.insert_temp(id.with("editing"), number(value, decimals, trim_zeros));
             d.insert_temp(id.with("select-all"), true);
         });
         ui.ctx().request_repaint();

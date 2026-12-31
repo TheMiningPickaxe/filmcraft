@@ -203,6 +203,9 @@ pub struct TimelineView {
     pub audio_track_h: f32,
     /// The track headers' whole width, the strip and the switches included.
     pub header_w: f32,
+    /// The track header column was pulled off the panel; `header_w` is the width it comes back to.
+    #[serde(default)]
+    pub headers_hidden: bool,
     pub show_thumbnails: bool,
     /// Which frames a video clip shows while `show_thumbnails` is on (the wrench menu).
     #[serde(default = "thumbnail_mode_default")]
@@ -348,7 +351,8 @@ impl Default for TimelineView {
             split: 0.5,
             video_track_h: 60.0,
             audio_track_h: 56.0,
-            header_w: 204.0,
+            header_w: crate::panels::timeline::headers::FULL,
+            headers_hidden: false,
             show_thumbnails: true,
             thumbnail_mode: thumbnail_mode_default(),
             show_waveforms: true,

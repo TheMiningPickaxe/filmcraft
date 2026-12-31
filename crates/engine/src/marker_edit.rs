@@ -1,7 +1,7 @@
 //! Explicit marker ownership and atomic single/bulk edits.
 use crate::{
-    EngineError, Result, Session,
-    commands::{bad, marker_author_p, marker_color_p},
+    EditorState, EngineError, Result, Session,
+    commands::{bad, marker_author_p, marker_color_p, merge_key_p},
 };
 use filmcraft_project::{ItemId, Marker, MarkerId, MarkerKind, Project};
 use filmcraft_time::{FrameRate, Tick};
@@ -114,7 +114,10 @@ pub(crate) fn run(s: &mut Session, p: &Value, delete: bool) -> Result<Value> {
             Some(value.to_string())
         }
     };
-    s.edit(if delete { "Delete Markers" } else { "Edit Markers" }, |project, _| {
+    let label = if delete { "Delete Markers" } else { "Edit Markers" };
+    // "merge" makes a run of live edits (a colour dragged on the wheel) one undo step
+    let merge = merge_key_p(p, || format!("markers.edit:{}:{ids:?}", owner.0)).filter(|_| !delete);
+    let change = |project: &mut Project, _: &mut EditorState| {
         let markers = list(project, owner)?;
         let present: BTreeSet<_> = markers.iter().map(|m| m.id).collect();
         if !ids.is_subset(&present) {
@@ -168,6 +171,10 @@ pub(crate) fn run(s: &mut Session, p: &Value, delete: bool) -> Result<Value> {
             markers.sort_by_key(|m| m.start);
         }
         Ok(())
-    })?;
+    };
+    match &merge {
+        Some(key) => s.edit_merged(label, key, change),
+        None => s.edit(label, change),
+    }?;
     Ok(json!({"count":ids.len()}))
 }

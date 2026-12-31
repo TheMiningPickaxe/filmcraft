@@ -24,15 +24,19 @@ pub mod display;
 mod drops;
 mod edits;
 mod empty;
+mod fine_ruler;
 pub(crate) mod headers;
+mod lengths;
 pub(super) mod lines;
 mod menus;
 pub(super) mod model;
+mod playhead_line;
 mod preview;
 mod probe;
 mod ruler_markers;
 mod scrollbars;
 mod sliders;
+mod tall_ruler;
 mod toolbar;
 mod waveforms;
 mod work_bar;
@@ -42,9 +46,9 @@ pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 pub(crate) use probe::{hit_json, locate};
 pub use scrollbars::geometry::{max_pps, max_scroll, min_pps, scroll_to_reveal, timeline_extent, zoom_about};
 pub(crate) use scrollbars::{
-    BarHost, BarSpec, HostView, TimerHost, Tokens, bar_on_top, capture_controls, close_label_picker, column_x, controls_arrow, draw_host_bar,
+    BarHost, BarSpec, HostView, TimerHost, Tokens, bar_on_top, capture_controls, close_color_picker, column_x, controls_arrow, draw_host_bar,
     flyout_to_the_right, label_swatch, pill_switch, popup_corner, popup_frame, position_indicator_on, reconcile_controls_capture, set_timer_hidden,
-    small_readout, timer_hidden, timer_minimized, timer_settings,
+    setting_hint_after, small_readout, timer_hidden, timer_minimized, timer_settings,
 };
 pub use scrollbars::{
     controls_listening, flush_pending_zoombar_view_change, route_forwarded_slider_shortcut, route_slider_shortcut, set_track_slider_hidden, set_zoombar_hidden,
@@ -99,6 +103,8 @@ pub type PeakKey = (ItemId, usize);
 /// Session state of the Timeline.
 #[derive(Default)]
 pub struct TlState {
+    /// How far the Timeline reaches past each sequence's end.
+    pub(crate) lengths: lengths::Lengths,
     /// The cached waveform peaks.
     pub peaks: waveforms::PeakCache,
     /// The Duplicate Frame Markers.
@@ -118,6 +124,10 @@ pub struct TlState {
     /// The tab menu's Sync Visual Settings With: the sequence picked in its list, and whether the list is open.
     pub sync_choice: Option<u64>,
     pub sync_list_open: bool,
+    /// The button held on the ruler is scrubbing the playhead: the marker under the pointer then asks for its cursor.
+    pub(crate) scrubbing: bool,
+    /// Last frame's height of the audio tracks' pane.
+    pub(crate) audio_room: f32,
     /// A track being made taller or shorter at its line.
     pub line_drag: Option<sliders::LineDrag>,
     /// The window that says how to bring the hidden Mix track back is open.
@@ -148,8 +158,6 @@ pub struct TlState {
     pub zoombar_track_control: bool,
     pub zoombar_unlock_catchup: bool,
     pub track_slider_dragging: bool,
-    /// The space between the toolbar's buttons that spreads them over the track headers.
-    pub toolbar_gap: Option<f32>,
     /// The track header column: its line, its narrow looks and its Customize window.
     pub headers: headers::State,
     pub track_ring_w: [f32; 2],
@@ -277,6 +285,53 @@ fn offset_ruler_labels(
     });
 }
 
+/// Repaints, in its strip's colour, the lane wash of every track coloured from its strip: the widget washes it in a
+/// label's colour, under the clips.
+fn fill_coloured_lanes(
+    app: &FilmcraftApp,
+    ctx: &egui::Context,
+    (layer, from): (egui::LayerId, usize),
+    seq: &filmcraft_project::Sequence,
+    rows: &[craft::timeline::ui::TimelineRow],
+) {
+    let mut fills: Vec<(f32, f32, f32, Color32)> = rows
+        .iter()
+        .filter_map(|row| {
+            let track = seq.track(filmcraft_project::TrackId(row.track.0))?;
+            Some((row.lane_left, row.rect.min.y, row.rect.max.y, headers::track_fill(app, track)?))
+        })
+        .collect();
+    if fills.is_empty() {
+        return;
+    }
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let washes: Vec<(usize, Color32)> = list
+            .all_entries()
+            .enumerate()
+            .skip(from)
+            .filter_map(|(at, clipped)| {
+                let egui::Shape::Rect(shape) = &clipped.shape else { return None };
+                if !(1..=64).contains(&shape.fill.a()) {
+                    return None;
+                }
+                let lane = fills.iter().position(|&(left, top, bottom, _)| {
+                    (shape.rect.left() - left).abs() < 1.5 && (shape.rect.top() - top).abs() < 2.5 && (shape.rect.bottom() - bottom).abs() < 2.5
+                })?;
+                // the first such rectangle of a lane is its wash
+                Some((at, fills.swap_remove(lane).3))
+            })
+            .collect();
+        for (at, colour) in washes {
+            list.mutate_shape(egui::layers::ShapeIdx(at), |clipped| {
+                if let egui::Shape::Rect(shape) = &mut clipped.shape {
+                    shape.fill = colour;
+                }
+            });
+        }
+    });
+}
+
 /// The fill of a selected gap: light, so it stands out from the empty lane.
 const SELECTED_GAP: Color32 = Color32::from_gray(0xe2);
 
@@ -362,6 +417,77 @@ fn ease_view(app: &mut FilmcraftApp, _ctx: &egui::Context) {
     v.before_show();
 }
 
+/// The widget stops its own zooms at [`craft::timeline::TimeView::MAX_ZOOM`], which the Maximum Zoom Level goes far past
+/// in Milliseconds and Audio Samples: a wheel turn, pinch or Zoom tool click it cut short there is made again in full,
+/// from the zoom and left edge (`before`) the pass started with.
+fn full_zoom(app: &FilmcraftApp, ctx: &egui::Context, view: &mut craft::timeline::TimeView, (pps, start): (f64, f64), lane_left: f32) {
+    let most = craft::timeline::TimeView::MAX_ZOOM;
+    let cut_short = pps > 0.0 && view.points_per_second == most && pps != most;
+    let ceiling = max_pps(app.last_timeline_width, app.session.state.timeline_ui.max_zoom_secs());
+    if !cut_short || ceiling <= most {
+        return;
+    }
+    let (factor, pointer) = ctx.input(|i| {
+        let turn = f64::from(i.smooth_scroll_delta.y);
+        let factor = if i.zoom_delta() != 1.0 {
+            f64::from(i.zoom_delta())
+        } else if turn != 0.0 {
+            (1.0 + turn * 0.01).clamp(0.5, 2.0)
+        } else if i.pointer.primary_clicked() {
+            if i.modifiers.alt { 0.5 } else { 2.0 }
+        } else {
+            1.0
+        };
+        (factor, i.pointer.latest_pos())
+    });
+    // the time under the pointer stays there
+    let width = f64::from(app.last_timeline_width.max(1.0));
+    let x = pointer.map_or(width / 2.0, |p| f64::from(p.x - lane_left)).clamp(0.0, width);
+    let anchor = start + x / pps;
+    view.points_per_second = (pps * factor).min(ceiling);
+    view.start = filmcraft_time::Tick::from_seconds_f64((anchor - x / view.points_per_second).max(0.0));
+}
+
+/// Zoom In or Zoom Out past the widget's own ceiling, made here about the playhead as the widget makes them under it;
+/// `false` leaves the command to the widget.
+pub(crate) fn zoom_past_widget(app: &mut FilmcraftApp, id: &str) -> bool {
+    let factor = match id {
+        "view.zoomIn" => 1.6,
+        "view.zoomOut" => 1.0 / 1.6,
+        _ => return false,
+    };
+    if app.ui.timeline.target_pps * factor <= craft::timeline::TimeView::MAX_ZOOM {
+        return false;
+    }
+    let playhead = app.session.precise_playhead().seconds();
+    let max_zoom = app.session.state.timeline_ui.max_zoom_secs();
+    zoom_about(&mut app.ui.timeline, factor, playhead, app.last_timeline_width, max_zoom);
+    true
+}
+
+/// The focused widget zooms on = and - itself, and stops at its own ceiling: past it the keys are taken ahead of the
+/// widget and run as Zoom In and Zoom Out.
+fn zoom_keys_past_widget(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    use craft::keymap::{Chord, Key, Mods};
+    if app.ui.focused != crate::dock::PanelKind::Timeline || app.modal_open(ctx) || ctx.text_edit_focused() {
+        return;
+    }
+    let owner = egui::Id::unique("timeline-deep-zoom-keys");
+    let most = craft::timeline::TimeView::MAX_ZOOM;
+    for (key, factor, command) in [(Key::Equals, 1.6, "view.zoomIn"), (Key::Plus, 1.6, "view.zoomIn"), (Key::Minus, 1.0 / 1.6, "view.zoomOut")] {
+        if app.ui.timeline.target_pps * factor <= most {
+            continue;
+        }
+        let chord = Chord::new(Mods::NONE, key);
+        if craft::ui::runtime::keys::take_claimed(ctx, owner, chord)
+            && let Err(error) = crate::menus::invoke_command(app, ctx, command, serde_json::json!({}))
+        {
+            app.ui.status = error;
+        }
+        craft::ui::runtime::keys::capture(ctx, owner, chord);
+    }
+}
+
 /// Draw the Timeline over `rect` and apply what the user did. With no (or a damaged) active
 /// sequence it shows the empty state.
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
@@ -369,6 +495,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let ctx = ui.ctx().clone();
     clips::pump(app, &ctx);
     sliders::before(app, ui);
+    app.tl.lengths.load(&app.session);
     let full = rect;
     let mut bands = sliders::bands(app, full);
     let rect = bands.widget;
@@ -381,29 +508,33 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     };
     refit_after_first_clip(&mut app.ui.timeline, seq.duration().seconds() <= 0.0);
-    let extra = app.session.state.timeline_ui.extra_lengths.get(&seq_id.0).copied().unwrap_or(0.0);
-    scrollbars::set_extra_length(extra);
+    let (room, grew) = app.tl.lengths.room(seq_id.0, seq.duration().seconds());
+    if grew {
+        // a zoom the shorter length held back stays where it is, rather than springing out to the new one
+        app.ui.timeline.layout_clamp = None;
+    }
+    scrollbars::set_timeline_room(room);
     sliders::limits(app, &ctx, seq);
+    zoom_keys_past_widget(app, &ctx);
     ease_view(app, &ctx);
     let scroll_before = app.ui.timeline.target_scroll;
     app.tl.playback_auto_scroll = None;
     let tip = app.tl.preview.tip();
     // The widget draws its own zoom bar and vertical bar along the bottom and right edges of what it is given. Give
     // it that room past the clip, so only the Timeline sliders show and take the pointer.
-    // a hidden or minimized timer gives its room back: the widget is drawn that much higher, its top clipped away
-    // a column narrower than the widget's own headers: the widget is drawn that much further left, its headers clipped
-    // away, so the time area starts at the line and FilmCraft draws the column
-    let header_w = app.ui.timeline.header_w.clamp(headers::LEAST, headers::FULL);
-    // the widget's headers have a least width of their own, which can be more than where its toolbar ends. Without a
-    // targeting switch the widget puts the track's name badge over its source patch, and it always has its colour strip,
-    // so FilmCraft draws the column without either, at any width
-    let narrow = header_w < app.tl.headers.native.unwrap_or(headers::NATIVE_LEAST).max(headers::NATIVE_LEAST)
-        || !headers::shows(app, headers::Part::Target)
-        || !headers::shows(app, headers::Part::ColorStrip);
-    let tuck = if narrow { app.tl.headers.native.unwrap_or(headers::NATIVE_LEAST) - header_w } else { 0.0 };
+    // the head over the tracks is as tall as the timer and the toolbar in it: the widget is drawn that much higher, its
+    // top clipped away, or lower for a toolbar of two rows
+    // FilmCraft draws the track header column itself, at every width: the widget keeps its own headers under it, drawn
+    // that much further left or right that the time area starts at the line, and clipped away
+    headers::retract(app, &ctx);
+    let header_w = headers::column_width(app);
+    let tuck = app.tl.headers.native.unwrap_or(headers::NATIVE_LEAST) - header_w;
+    // what the column shows is laid out at its narrowest while it is pulled off the panel; gone, it takes no head
+    let laid_out = header_w.max(headers::LEAST);
     // the large timer gives way to the small one only where the column cannot hold it and its cog
-    let small_timer = narrow && scrollbars::large_timer_reach(&ctx).is_none_or(|reach| header_w < reach.ceil());
-    let timer_shift = scrollbars::timeline_shift(app, &ctx, rect.min - egui::vec2(tuck, 0.0), narrow.then(|| headers::toolbar_height(header_w)), small_timer);
+    let small_timer = !headers::large_timer_fits(&ctx, laid_out);
+    let toolbar_room = (!headers::gone(app)).then(|| headers::toolbar_height(laid_out));
+    let timer_shift = scrollbars::timeline_shift(app, &ctx, rect.min - egui::vec2(tuck, 0.0), toolbar_room, small_timer);
     bands.shift = timer_shift;
     let bar = sliders::widget_bar(ui);
     let widget_rect = Rect::from_min_max(rect.min - egui::vec2(tuck, timer_shift), rect.max + egui::vec2(bar, bar));
@@ -412,15 +543,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let master_h = sliders::master_h(app);
     app.tl.pane_room = pane_room;
     let zoom_before = app.ui.timeline.target_pps;
+    let start_before = app.ui.timeline.target_scroll;
     let saved_clip = ui.clip_rect();
     let mut widget_clip = saved_clip.intersect(rect);
-    if narrow {
-        widget_clip.min.x = widget_clip.min.x.max(rect.min.x + header_w);
-    }
+    widget_clip.min.x = widget_clip.min.x.max(rect.min.x + header_w);
     ui.set_clip_rect(widget_clip);
     let (shapes_layer, shapes_before) = (ui.layer_id(), ctx.graphics(|g| g.get(ui.layer_id()).map_or(0, |list| list.next_idx().0)));
     let palette = label_palette(app);
-    let storage = model::Storage::new(app, seq);
+    let mut storage = model::Storage::new(app, seq);
+    if let Some((marker, start, duration)) = ruler_markers::dragged(&ctx) {
+        storage.drag_marker(marker, start, duration);
+    }
     app.frame_timing.scope("tl.setup", setup_started.elapsed());
     let widget_started = web_time::Instant::now();
     let (output, (view, v_scroll, a_scroll)) = {
@@ -442,12 +575,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let nest_on = !shared.session.state.sequences_as_clips;
         // A sequence with no saved view is fitted when it is first shown.
         let fit = tv.fit_requested;
-        // fitting shows what the sequence holds, without the added time
-        model.extra = if fit { filmcraft_time::Tick::ZERO } else { filmcraft_time::Tick::from_seconds_f64(extra.max(0.0)) };
+        // fitting shows what the sequence holds, without the room past it; the widget itself always reaches ten minutes past
+        model.extra = if fit { filmcraft_time::Tick::ZERO } else { filmcraft_time::Tick::from_seconds_f64((room - 600.0).max(0.0)) };
         model.work_area = seq.work_area.filter(|_| work_bar::track_gesture(&ctx, sliders::rows_top(widget_rect)));
-        // the widget's own toolbar is out of sight in a narrow column: its buttons keep the theme's spacing there
-        let toolbar_gap = shared.tl.toolbar_gap.filter(|_| !narrow);
-        let widget_header_w = if narrow { headers::NATIVE_LEAST } else { header_w };
         let output = craft::ui::runtime::env::with_env(
             ui,
             |scope| {
@@ -464,11 +594,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     .linked_selection(shared.session.state.linked_selection)
                     .no_modifier_trims(prefs.trim.selection_tool_roll_ripple)
                     .follow(follow, shared.playback.playing)
-                    .header_width(ColumnWidth::Fixed(widget_header_w))
+                    .header_width(ColumnWidth::Fixed(headers::NATIVE_LEAST))
                     .divider(sliders::widget_share(tv.split, pane_room, master_h))
                     .content(move |cx, face, visible, info| clips::paint(shared, cx, face, visible, info))
                     .wheel_scroll(wheel)
-                    .toolbar_lead(move |ui: &mut egui::Ui| vec![toolbar::nest(ui, nest_on, toolbar_gap)])
+                    .toolbar_lead(move |ui: &mut egui::Ui| vec![toolbar::nest(ui, nest_on)])
                     .split_marks(split)
                     .render_bar(&render_bar)
                     .work_area_tooltip(work_area_tip(seq, app.start_offset()))
@@ -484,30 +614,41 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         );
         (output, model.finish())
     };
+    if app.session.state.timeline_ui.time_units != filmcraft_project::TimeUnits::Frames
+        && let (Some(axis), Some(row)) = (&output.axis, output.rows.first())
+    {
+        let ruler = Rect::from_min_max(pos2(row.lane_left - 1.0, widget_rect.min.y), pos2(widget_rect.max.x, sliders::rows_top(widget_rect)));
+        fine_ruler::fill(&ctx, shapes_layer, shapes_before, ruler, row.lane_left, axis);
+    }
+    // the widget's own shapes end here; what comes after is the Timeline's
+    let shapes_after = ctx.graphics(|g| g.get(shapes_layer).map_or(0, |list| list.next_idx().0));
     app.frame_timing.scope("tl.widget", widget_started.elapsed());
     let rest_started = web_time::Instant::now();
     // what is drawn over the widget from here shows over the whole panel again
     ui.set_clip_rect(saved_clip.intersect(rect));
     let mut output = output;
-    // a widget that stayed wider than the line was set to is drawn again with its headers tucked under the column
+    output.rows.retain(|row| row.track.0 != model::FREE_ROW);
+    // headers that came out another width than asked are tucked again, so the lanes still start at the line
     if let Some(row) = output.rows.first() {
         let native = row.lane_left - widget_rect.min.x;
-        if (narrow || native > header_w + 0.5) && app.tl.headers.native.is_none_or(|old| (old - native).abs() > 0.5) {
+        if app.tl.headers.native.is_none_or(|old| (old - native).abs() > 0.5) {
             app.tl.headers.native = Some(native);
             ctx.request_discard("timeline header width");
         }
     }
-    if narrow {
-        for row in &mut output.rows {
-            row.rect.min.x = rect.min.x;
-            row.visible.min.x = rect.min.x;
-        }
+    for row in &mut output.rows {
+        row.rect.min.x = rect.min.x;
+        row.visible.min.x = rect.min.x;
     }
     let handle = {
         let env = craft::ui::runtime::env::Env::of(ui);
         (craft::ui::style::rgba_color(env.tokens.color.accent.solid), env.tokens.stroke.thick)
     };
     remove_widget_shading(&ctx, shapes_layer, shapes_before, &output.rows, handle);
+    if let Some(row) = output.rows.first() {
+        clips::drop_overflowing_names(&ctx, shapes_layer, shapes_before, Rect::from_min_max(pos2(row.lane_left, sliders::rows_top(widget_rect)), rect.max));
+    }
+    fill_coloured_lanes(app, &ctx, (shapes_layer, shapes_before), seq, &output.rows);
     if let (Some(gap), Some(axis), Some(row)) = (app.session.state.gap_selection, &output.axis, output.rows.first()) {
         let env = craft::ui::runtime::env::Env::of(ui);
         let style = craft::ui::style::StyleCx::of_env(&ctx, &env);
@@ -527,14 +668,37 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             work_bar::Place { layer: shapes_layer, from: shapes_before, lane_left: row.lane_left, right: rect.max.x, rows_top: sliders::rows_top(widget_rect) };
         work_bar::show(app, ui, seq, axis, place, &work_area_tip(seq, app.start_offset()));
     }
-    if app.session.state.timeline_ui.compact_markers
-        && let (Some(axis), Some(row)) = (&output.axis, output.rows.first())
-    {
-        ruler_markers::show(app, ui, shapes_layer, shapes_before, axis, row.lane_left, seq);
+    // after the Work Area Bar has raised the ruler, so where its lines stand is known
+    let numbers_end = output.rows.first().and_then(|row| {
+        let rows_top = sliders::rows_top(widget_rect);
+        let room = Rect::from_min_max(pos2(row.lane_left - 1.0, rect.min.y), pos2(rect.max.x, rows_top));
+        // level with what the header column shows, and under the classic marker flags
+        let head_top = headers::head_top(app, &ctx, rect.min.y, rows_top);
+        let top = ruler_markers::flags_end(app, &ctx, seq).map_or(head_top, |flags| head_top.max(flags + 4.5));
+        // with compact markers beside a shown timer, the numbers and lines are set a little smaller
+        let calm = app.session.state.timeline_ui.compact_markers && !headers::gone(app) && !scrollbars::timer_hidden(app, scrollbars::TimerHost::Timeline);
+        let start_x = output.axis.as_ref().map_or(row.lane_left, |axis| axis.x_of(filmcraft_time::Tick::ZERO, row.lane_left));
+        let start = tall_ruler::Start { x: start_x, at_edge: headers::gone(app) };
+        tall_ruler::fill(&ctx, shapes_layer, (shapes_before, shapes_after), room, top, calm, start)
+    });
+    if let Some(row) = output.rows.first() {
+        let lanes = Rect::from_min_max(pos2(row.lane_left, sliders::rows_top(widget_rect)), rect.max);
+        let colour = {
+            let env = craft::ui::runtime::env::Env::of(ui);
+            let style = craft::ui::style::StyleCx::of_env(&ctx, &env);
+            style.color(style.tokens.color.line.focus).egui()
+        };
+        playhead_line::join(ui, (shapes_before, shapes_after), colour, lanes);
+    }
+    if let (Some(axis), Some(row)) = (&output.axis, output.rows.first()) {
+        ruler_markers::show(app, ui, (shapes_layer, shapes_before), axis, row.lane_left, seq, numbers_end);
     }
     // a zoom key with Playhead Centering on keeps the playhead exactly in the middle of the Timeline while it zooms, up
     // to the zoom the limits allow
     let mut view = view;
+    if let Some(row) = output.rows.first() {
+        full_zoom(app, &ctx, &mut view, (zoom_before, start_before), row.lane_left);
+    }
     // a zoom the widget made by itself (its own zoom keys) with Playhead Centering on: the playhead goes to the middle
     // and stays there while it eases. A wheel or pinch zoom, a drag of a slider and the zoom commands that already
     // started one do not count.
@@ -571,18 +735,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.last_timeline_width = output.rows.first().map_or(app.last_timeline_width, |row| rect.max.x - row.lane_left);
         app.last_timeline_center_x = output.rows.first().map_or(app.last_timeline_center_x, |row| (rect.max.x + row.lane_left) / 2.0);
     }
-    let column = headers::Widget {
-        rows: &output.rows,
-        rows_top: sliders::rows_top(widget_rect),
-        lanes: output.rows.first().map(|row| row.lane_left),
-        mix: sliders::mix_row(app, &bands),
-    };
-    headers::show(app, ui, rect, column, narrow);
-    let header_line = output.rows.first().map(|row| (row.lane_left, sliders::rows_top(widget_rect)));
+    let column = headers::Widget { rows: &output.rows, rows_top: sliders::rows_top(widget_rect), mix: sliders::mix_row(app, &bands) };
+    headers::show(app, ui, rect, column);
+    let header_line = !output.rows.is_empty();
     sliders::after(app, ui, &bands, seq, &output.rows);
     // after the track lines, whose pointer shape it takes over where they cross
-    if let Some((lane_left, rows_top)) = header_line {
-        headers::line(app, ui, rect, lane_left, rows_top, narrow);
+    if header_line {
+        headers::line(app, ui, rect);
     }
     if output.axis.is_some() {
         let tv = &mut app.ui.timeline;
@@ -598,12 +757,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if let Some(toolbar) = &output.toolbar {
         toolbar::after(app, ui.ctx(), toolbar);
-        // the buttons spread over the width the column is set to, which the widget's head may not have reached yet
-        let lanes_left = app.tl.rows.first().map(|_| widget_rect.left() + header_w);
-        let place = toolbar::Place { layer: shapes_layer, from: shapes_before, clip: saved_clip.intersect(rect), left: widget_rect.left(), lanes_left };
-        if !narrow {
-            toolbar::places(app, ui, toolbar, seq_id.0, &place);
-        }
     }
     if let Some(error) = &output.timecode_error {
         app.ui.status = craft::ui::runtime::env::Env::of(ui).words::<craft::timeline::ui::TimecodeWords>().message(error);
@@ -616,9 +769,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     menus::show(app, ui, &response);
     headers::window(app, &ctx);
-    if !narrow {
-        scrollbars::timeline_timer(app, ui, rect.min, timer_shift);
-    }
     app.auto.publish(ui);
     app.frame_timing.scope("tl.rest", rest_started.elapsed());
 }

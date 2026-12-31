@@ -27,7 +27,7 @@ impl SequenceView {
             return None;
         }
         Some(SequenceView {
-            pps: self.pps.clamp(1e-3, 1e5),
+            pps: self.pps.clamp(1e-3, 1e8),
             scroll: self.scroll.clamp(0.0, 1e7),
             v_scroll: self.v_scroll.clamp(0.0, 1e6),
             a_scroll: self.a_scroll.clamp(0.0, 1e6),
@@ -111,6 +111,47 @@ impl TimeUnits {
             Self::AudioSamples => FrameRate::new(sample_rate.max(1).into(), 1),
         }
     }
+
+    /// How much closer the Maximum Zoom Level goes than in Frames: its default is 0.4 s counted in frames, 0.05 s in
+    /// milliseconds and 0.001 s in audio samples, with every preset and limit in the same proportion.
+    pub fn zoom_scale(self) -> f64 {
+        match self {
+            Self::Frames => 1.0,
+            Self::Milliseconds => 0.125,
+            Self::AudioSamples => 0.0025,
+        }
+    }
+
+    /// The longest the Maximum Zoom Level may be, in seconds: 3 s in frames, 300 ms in milliseconds and 7.5 ms in
+    /// audio samples.
+    pub fn longest_zoom_level(self) -> f64 {
+        if self == Self::Milliseconds { 0.3 } else { 3.0 * self.zoom_scale() }
+    }
+}
+
+/// The Maximum Zoom Level of one of the finer time units, each value as it reads in Frames
+/// ([`TimeUnits::zoom_scale`] scales it). Each unit keeps its own, so a Custom value set in one leaves the others alone.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaxZoom {
+    pub seconds: f64,
+    pub custom: bool,
+    /// The last Custom value, restored when Custom is chosen again.
+    pub last_custom: f64,
+}
+
+impl Default for MaxZoom {
+    fn default() -> Self {
+        Self { seconds: 0.4, custom: false, last_custom: 0.4 }
+    }
+}
+
+impl MaxZoom {
+    /// Both values bounded to 0.05-3; hostile or unset ones give the 0.4 default.
+    fn checked(self) -> Self {
+        let bounded = |v: f64| if v.is_finite() && v > 0.0 { v.clamp(0.05, 3.0) } else { 0.4 };
+        Self { seconds: bounded(self.seconds), custom: self.custom, last_custom: bounded(self.last_custom) }
+    }
 }
 
 /// Project-scoped Timeline display and interaction settings. These are serialized beside the
@@ -165,9 +206,12 @@ pub struct TimelineUiSettings {
     pub audio_indicator_color: String,
     pub offline_indicator_color: String,
     /// Maximum Zoom Level: the smallest number of seconds the view may show (0.1 = Closest,
-    /// 0.2 = Close, 0.4 = Default, 0.8 = Far; Custom 0.05-3).
+    /// 0.2 = Close, 0.4 = Default, 0.8 = Far; Custom 0.05-3). These are the values of Frames; the finer units keep
+    /// their own in [`Self::max_zoom_milliseconds`] and [`Self::max_zoom_samples`], read through [`Self::max_zoom`].
     pub max_zoom_seconds: f64,
     pub max_zoom_custom: bool,
+    pub max_zoom_milliseconds: MaxZoom,
+    pub max_zoom_samples: MaxZoom,
     /// The last Custom values of each dialog slider, restored when Custom is chosen again.
     /// Files written before they existed start at the one-time Custom defaults.
     #[serde(default = "default_playhead_custom")]
@@ -227,6 +271,13 @@ pub struct TimelineUiSettings {
     pub compact_markers: bool,
     /// The track header buttons taken off the headers in the Customize window, by key.
     pub header_hidden: Vec<String>,
+    /// The buttons the headers start without that were put on them there, by key.
+    pub header_added: Vec<String>,
+    /// The order of the header buttons, and of the toolbar's, as dragged there: one list for each look that differs from
+    /// its default, by key.
+    pub header_orders: std::collections::BTreeMap<String, Vec<String>>,
+    /// The colour strips of the track headers that were changed there, by track.
+    pub strip_colors: std::collections::BTreeMap<u64, StripColor>,
     /// Frames, Milliseconds or Audio Samples (the ruler's menu and the timers' menus).
     #[serde(default)]
     pub time_units: TimeUnits,
@@ -248,13 +299,15 @@ pub struct TimelineUiSettings {
     /// The longest each clip has been as far as Effect Controls' slider has seen it (clip id, seconds): Overflow with
     /// Historical Length makes the overflow that long.
     pub clip_lengths: std::collections::BTreeMap<u64, f64>,
-    /// Hide Track on the Timeline's Mix row: the Mix track is gone until it is unhidden from the Timeline's menu.
+    /// The Timeline's Mix row shows: closed to start with, opened from the Timeline's menu or the wrench menu and closed
+    /// again with Hide Track on the row.
+    pub mix_track_shown: bool,
+    /// The Mix row was closed by hand: the Timeline's menus offer to bring it back. One never opened is not offered.
     pub mix_track_hidden: bool,
     /// The wrench menu's Captions Track switch is off: the caption tracks' rows are left out of the Timeline.
     pub captions_hidden: bool,
-    /// Time added past each sequence's end with the Timeline's length button (sequence id, seconds): the Timeline
-    /// reaches that much farther than its usual ten minutes past the end.
-    pub extra_lengths: std::collections::BTreeMap<u64, f64>,
+    /// The caption tracks hidden one by one from their menu (Hide Track, Hide Empty Tracks), by track id.
+    pub hidden_caption_tracks: Vec<u64>,
     /// Tracks made taller or shorter at the line beside them: each one's height as a factor of the Timeline's track
     /// height (track id, factor).
     pub track_scales: std::collections::BTreeMap<u64, f32>,
@@ -296,6 +349,8 @@ pub struct BarLook {
     pub max_zoom_seconds: f64,
     pub max_zoom_custom: bool,
     pub max_zoom_last_custom: f64,
+    pub max_zoom_milliseconds: MaxZoom,
+    pub max_zoom_samples: MaxZoom,
     /// Keyframe Indicators (Effect Controls' slider only, so not one of the fields swapped with the Timeline's): marks on
     /// the slider where the selected clips have keyframes.
     pub keyframe_indicators: bool,
@@ -340,6 +395,8 @@ impl Default for BarLook {
             max_zoom_seconds: 0.4,
             max_zoom_custom: false,
             max_zoom_last_custom: 0.4,
+            max_zoom_milliseconds: MaxZoom::default(),
+            max_zoom_samples: MaxZoom::default(),
             keyframe_indicators: true,
             keyframe_colors: DEFAULT_KEYFRAME_COLORS.iter().map(|c| (*c).to_string()).collect(),
             overflow: false,
@@ -373,6 +430,8 @@ impl BarLook {
         swap(&mut self.max_zoom_seconds, &mut s.max_zoom_seconds);
         swap(&mut self.max_zoom_custom, &mut s.max_zoom_custom);
         swap(&mut self.max_zoom_last_custom, &mut s.max_zoom_last_custom);
+        swap(&mut self.max_zoom_milliseconds, &mut s.max_zoom_milliseconds);
+        swap(&mut self.max_zoom_samples, &mut s.max_zoom_samples);
     }
 
     /// These settings bounded like the Timeline's own.
@@ -432,6 +491,8 @@ impl Default for TimelineUiSettings {
             audio_indicator_color: "#2e7d32".to_string(),
             offline_indicator_color: "#d32f2f".to_string(),
             max_zoom_seconds: 0.4,
+            max_zoom_milliseconds: MaxZoom::default(),
+            max_zoom_samples: MaxZoom::default(),
             max_zoom_custom: false,
             playhead_side_last_custom: 15.0,
             shift_drag_last_custom: 1.0,
@@ -458,6 +519,9 @@ impl Default for TimelineUiSettings {
             timer_hidden: false,
             compact_markers: false,
             header_hidden: Vec::new(),
+            header_added: Vec::new(),
+            header_orders: std::collections::BTreeMap::new(),
+            strip_colors: std::collections::BTreeMap::new(),
             time_units: TimeUnits::Frames,
             start_default: None,
             start_from_first_clip: false,
@@ -466,15 +530,36 @@ impl Default for TimelineUiSettings {
             effects_timer_hidden: false,
             effects_side_slider_hidden: false,
             clip_lengths: std::collections::BTreeMap::new(),
+            mix_track_shown: false,
             mix_track_hidden: false,
             captions_hidden: false,
-            extra_lengths: std::collections::BTreeMap::new(),
+            hidden_caption_tracks: Vec::new(),
             track_scales: std::collections::BTreeMap::new(),
             tab_labels: std::collections::BTreeMap::new(),
             sequence_displays: std::collections::BTreeMap::new(),
             viewport_bar: BarLook::default(),
             effects_bar: BarLook { playhead_side_seconds: 3.0, ..BarLook::default() },
         }
+    }
+}
+
+/// The colour strip of a track's header as set there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StripColor {
+    /// "#rrggbb"; empty shows the colour of the track's label.
+    pub color: String,
+    /// In percent.
+    pub opacity: u8,
+}
+
+impl StripColor {
+    pub const DEFAULT_OPACITY: u8 = 35;
+}
+
+impl Default for StripColor {
+    fn default() -> Self {
+        Self { color: String::new(), opacity: Self::DEFAULT_OPACITY }
     }
 }
 
@@ -517,16 +602,29 @@ impl TimelineUiSettings {
         if !self.track_slider_decouple {
             self.track_slider_snap = false;
         }
-        self.extra_lengths.retain(|_, seconds| seconds.is_finite() && *seconds > 0.0);
-        for seconds in self.extra_lengths.values_mut() {
-            *seconds = seconds.min(Self::MAX_EXTRA_LENGTH);
-        }
         self.track_scales.retain(|_, scale| scale.is_finite());
         for scale in self.track_scales.values_mut() {
             *scale = scale.clamp(0.05, 40.0);
         }
         for label in self.tab_labels.values_mut() {
             label.color = normalize_project_hex_color(&label.color).unwrap_or_else(|| TabLabel::DEFAULT_COLOR.to_string());
+        }
+        self.hidden_caption_tracks.truncate(1024);
+        while self.strip_colors.len() > 1024 {
+            self.strip_colors.pop_last();
+        }
+        for strip in self.strip_colors.values_mut() {
+            strip.color = normalize_project_hex_color(&strip.color).unwrap_or_default();
+            strip.opacity = strip.opacity.min(100);
+        }
+        // the header lists name a handful of buttons: anything longer comes from a damaged or hostile file
+        self.header_orders.retain(|key, _| key.len() <= 32);
+        while self.header_orders.len() > 16 {
+            self.header_orders.pop_last();
+        }
+        for list in [&mut self.header_hidden, &mut self.header_added].into_iter().chain(self.header_orders.values_mut()) {
+            list.truncate(32);
+            list.retain(|key| key.len() <= 32);
         }
         self.timeline_control_bindings.truncate(14);
         self.timeline_control_bindings.resize(14, String::new());
@@ -545,6 +643,8 @@ impl TimelineUiSettings {
         self.max_zoom_seconds = if self.max_zoom_seconds.is_finite() && self.max_zoom_seconds > 0.0 { self.max_zoom_seconds.clamp(0.05, 3.0) } else { 0.4 };
         self.max_zoom_last_custom =
             if self.max_zoom_last_custom.is_finite() && self.max_zoom_last_custom > 0.0 { self.max_zoom_last_custom.clamp(0.05, 3.0) } else { 0.4 };
+        self.max_zoom_milliseconds = self.max_zoom_milliseconds.checked();
+        self.max_zoom_samples = self.max_zoom_samples.checked();
         self.track_slider_shift_drag_speed =
             if self.track_slider_shift_drag_speed.is_finite() { self.track_slider_shift_drag_speed.clamp(0.1, 10.0) } else { 1.0 };
         // the value Custom restores must be bounded like the active one
@@ -570,13 +670,38 @@ impl TimelineUiSettings {
         }
     }
 
-    /// The most seconds that can be added past a sequence's end: a hundred hours.
-    pub const MAX_EXTRA_LENGTH: f64 = 360_000.0;
+    /// Shows or closes the Timeline's Mix row.
+    pub fn set_mix_track_shown(&mut self, shown: bool) {
+        self.mix_track_shown = shown;
+        self.mix_track_hidden = !shown;
+    }
 
-    /// The Maximum Zoom Level in seconds: the smallest number of seconds the view may show,
-    /// sanely clamped to 0.05-3 (hostile or unset values give the 0.4 s default).
+    /// The Maximum Zoom Level of the units the Timeline counts in.
+    pub fn max_zoom(&self) -> MaxZoom {
+        match self.time_units {
+            TimeUnits::Frames => MaxZoom { seconds: self.max_zoom_seconds, custom: self.max_zoom_custom, last_custom: self.max_zoom_last_custom },
+            TimeUnits::Milliseconds => self.max_zoom_milliseconds,
+            TimeUnits::AudioSamples => self.max_zoom_samples,
+        }
+    }
+
+    /// Keeps `zoom` as the Maximum Zoom Level of the units the Timeline counts in.
+    pub fn set_max_zoom(&mut self, zoom: MaxZoom) {
+        match self.time_units {
+            TimeUnits::Frames => {
+                (self.max_zoom_seconds, self.max_zoom_custom, self.max_zoom_last_custom) = (zoom.seconds, zoom.custom, zoom.last_custom);
+            }
+            TimeUnits::Milliseconds => self.max_zoom_milliseconds = zoom,
+            TimeUnits::AudioSamples => self.max_zoom_samples = zoom,
+        }
+    }
+
+    /// The Maximum Zoom Level in seconds: the smallest number of seconds the view may show. Each unit's stored value
+    /// reads as in Frames, sanely clamped to 0.05-3 (hostile or unset values give the 0.4 s default); the finer units
+    /// scale it ([`TimeUnits::zoom_scale`]).
     pub fn max_zoom_secs(&self) -> f64 {
-        if self.max_zoom_seconds.is_finite() && self.max_zoom_seconds > 0.0 { self.max_zoom_seconds.clamp(0.05, 3.0) } else { 0.4 }
+        let frames = self.max_zoom().checked().seconds;
+        (frames * self.time_units.zoom_scale()).min(self.time_units.longest_zoom_level())
     }
 }
 

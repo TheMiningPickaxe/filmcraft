@@ -139,6 +139,12 @@ pub(crate) fn has_selection(s: &Session) -> std::result::Result<(), String> {
     has_seq(s)?;
     if s.state.selection.is_empty() { Err("no clips selected".into()) } else { Ok(()) }
 }
+/// Link needs two or more clips selected; a linked clip selected on its own can still be unlinked.
+fn can_link_or_unlink(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let selection = &s.state.selection;
+    if selection.len() < 2 && !link_unlinks(s, selection) { Err("select two or more clips to link".into()) } else { Ok(()) }
+}
 /// Clips or captions selected (Copy / Cut work on either).
 fn has_clips_or_captions(s: &Session) -> std::result::Result<(), String> {
     has_seq(s)?;
@@ -1792,7 +1798,8 @@ fn placed_end(s: &Session, ids: &[ClipId]) -> Option<Tick> {
 
 fn marker_list_mut(s: &mut Session) -> Result<(ItemId, Tick)> {
     let seq = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
-    Ok((seq, s.playhead()))
+    // exactly where the playhead stands: between two frames when the Timeline counts in finer units
+    Ok((seq, s.precise_playhead()))
 }
 
 /// Builds the command registry shared by the UI, CLI and control interfaces.
@@ -2663,7 +2670,7 @@ fn build() -> Vec<CommandSpec> {
             })?;
             Ok(Value::Null)
         }),
-        cmd!("clip.link", "Link", ["Clip"], Some("Cmd+L"), r#"{"clips":[id]?}"#, has_selection, |s, p| {
+        cmd!("clip.link", "Link", ["Clip"], Some("Cmd+L"), r#"{"clips":[id]?}"#, can_link_or_unlink, |s, p| {
             let sel = clips_p(s, p);
             // Unlink when any selected clip is linked, as the menus say (#1103)
             let linked = link_unlinks(s, &sel);
@@ -3136,7 +3143,7 @@ fn build() -> Vec<CommandSpec> {
                 json!({"frame": s.start_frame(item), "default": ui.start_default.is_some(), "fromFirstClip": ui.start_from_first_clip, "negatives": ui.start_negatives}),
             )
         }),
-        cmd!("sequence.setStartTime", "Set Start Time", [], None, r#"{"frame":i64}"#, has_seq, |s, p| {
+        cmd!("sequence.setStartTime", "Set Start Time", [], None, r#"{"frame":i64,"merge":string?}"#, has_seq, |s, p| {
             const CMD: &str = "sequence.setStartTime";
             let frame = p.get("frame").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "need `frame`"))?;
             if frame < 0 && !s.state.timeline_ui.start_negatives {
@@ -3148,7 +3155,9 @@ fn build() -> Vec<CommandSpec> {
             if frame.unsigned_abs() > day.unsigned_abs() {
                 return Err(bad(CMD, "the start time must be within 24 hours of zero"));
             }
-            s.edit_sequence("Set Start Time", |q, _, _| {
+            // the changes of one drag share a `merge` key and are one undo step
+            let merge = str_p(p, "merge").map(|key| format!("{CMD}:{key}"));
+            s.edit_sequence_as("Set Start Time", merge.as_deref(), |q, _, _| {
                 q.start_timecode = frame;
                 Ok(())
             })?;
@@ -3468,7 +3477,7 @@ fn build() -> Vec<CommandSpec> {
             "Edit Marker…",
             [],
             None,
-            r#"{"target":"program|source","sequence":id?,"item":id?,"marker":id|"markers":[id],"time":ticks?,"frame":i64?,"durationFrames":i64?,"name":str?,"comment":str?,"author":str?,"url":str?,"color":label_or_hex?,"kind":"comment|chapter|segmentation|webLink|flashCue"?}"#,
+            r#"{"target":"program|source","sequence":id?,"item":id?,"marker":id|"markers":[id],"time":ticks?,"frame":i64?,"durationFrames":i64?,"name":str?,"comment":str?,"author":str?,"url":str?,"color":label_or_hex?,"kind":"comment|chapter|segmentation|webLink|flashCue"?,"merge":bool|str?}"#,
             always,
             |s, p| crate::marker_edit::run(s, p, false)
         ),

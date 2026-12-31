@@ -3,8 +3,98 @@
 use craft::audio::ui::meter::{ChannelLevel, LoudnessReadout, MeterBridge, MeterScale, ScaleSide};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::sections::Panel;
+use egui::{Color32, Mesh, Pos2, Rect, Shape, pos2};
 
 use crate::FilmcraftApp;
+
+/// Meters are forest green up to [`GREEN_TO`], turn to yellow at [`YELLOW_AT`] and to red at full scale.
+const GREEN_TO: f32 = -6.0;
+const YELLOW_AT: f32 = -3.0;
+const FOREST: Color32 = Color32::from_rgb(46, 132, 56);
+const YELLOW: Color32 = Color32::from_rgb(232, 202, 44);
+const RED: Color32 = Color32::from_rgb(218, 52, 40);
+
+/// The colour of a meter at `db`.
+pub(crate) fn level_colour(db: f32) -> Color32 {
+    if db <= YELLOW_AT {
+        FOREST.lerp_to_gamma(YELLOW, ((db - GREEN_TO) / (YELLOW_AT - GREEN_TO)).clamp(0.0, 1.0))
+    } else {
+        YELLOW.lerp_to_gamma(RED, ((db - YELLOW_AT) / -YELLOW_AT).clamp(0.0, 1.0))
+    }
+}
+
+/// The fill of a bar from `floor` up to `level`, each part in its level's colour; `across` gives the two ends of the
+/// bar's cross line at a level.
+pub(crate) fn level_fill(floor: f32, level: f32, across: impl Fn(f32) -> [Pos2; 2]) -> Shape {
+    let mut mesh = Mesh::default();
+    if level > floor {
+        let top = level.min(0.0);
+        let turns = [GREEN_TO, YELLOW_AT].into_iter().filter(|db| *db > floor && *db < top);
+        let mut near = 0;
+        for db in std::iter::once(floor).chain(turns).chain([top]) {
+            let first = mesh.vertices.len() as u32;
+            for end in across(db) {
+                mesh.colored_vertex(end, level_colour(db));
+            }
+            if first > 0 {
+                mesh.add_triangle(near, near + 1, first);
+                mesh.add_triangle(near + 1, first + 1, first);
+            }
+            near = first;
+        }
+    }
+    mesh.into()
+}
+
+/// The rectangle of a shape that fills one.
+fn filled(shape: &Shape) -> Option<Rect> {
+    match shape {
+        Shape::Rect(fill) if fill.fill != Color32::TRANSPARENT => Some(fill.rect),
+        _ => None,
+    }
+}
+
+/// Shows a meter bridge of upright bars with `show`, then repaints by level the fills it draws in zone tones. `channels`
+/// are what it shows, `floor` the foot of its range, and `clip_light` whether each bar has a clip cell.
+pub(crate) fn coloured_by_level(ui: &mut egui::Ui, channels: &[ChannelLevel], floor: f32, clip_light: bool, show: impl FnOnce(&mut egui::Ui)) {
+    let from = ui.painter().add(Shape::Noop);
+    show(ui);
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let drawn: Vec<(usize, Rect)> =
+            list.all_entries().enumerate().skip(from.0).filter_map(|(at, clipped)| filled(&clipped.shape).map(|rect| (at, rect))).collect();
+        let column = |a: &Rect, b: &Rect| (a.left() - b.left()).abs() < 0.1 && (a.right() - b.right()).abs() < 0.1;
+        // every bar ends in the thin line of its peak, which tells where the bars stand
+        let mut bars: Vec<Rect> = Vec::new();
+        for (_, rect) in drawn.iter().filter(|(_, rect)| rect.height() <= 1.5 && rect.width() > 2.0) {
+            if !bars.iter().any(|bar| column(bar, rect)) {
+                bars.push(*rect);
+            }
+        }
+        if bars.len() != channels.len() {
+            return;
+        }
+        bars.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        for (bar, channel) in bars.iter().zip(channels) {
+            let parts: Vec<(usize, Rect)> = drawn.iter().copied().filter(|(_, rect)| column(bar, rect)).collect();
+            // the clip cell stands before the fills and the peak line after them
+            let Some(fills) = parts.get(usize::from(clip_light)..parts.len().saturating_sub(1)) else { continue };
+            let top = fills.iter().fold(f32::INFINITY, |top, (_, rect)| top.min(rect.top()));
+            let foot = fills.iter().fold(f32::NEG_INFINITY, |foot, (_, rect)| foot.max(rect.bottom()));
+            let level = channel.level.min(0.0);
+            if level <= floor || top >= foot {
+                continue;
+            }
+            let y = |db: f32| foot - (db - floor) / (level - floor) * (foot - top);
+            let mut fill = Some(level_fill(floor, level, |db| [pos2(bar.left(), y(db)), pos2(bar.right(), y(db))]));
+            for (at, _) in fills {
+                let shape = fill.take().unwrap_or(Shape::Noop);
+                list.mutate_shape(egui::layers::ShapeIdx(*at), |clipped| clipped.shape = shape);
+            }
+        }
+    });
+}
 
 /// Meter key of the recording input.
 pub(crate) const INPUT_METER: u64 = u64::MAX - 1;
@@ -93,6 +183,7 @@ pub(crate) fn feed_loudness(app: &mut FilmcraftApp) {
 
 /// Shows the Mix meters and loudness readout.
 pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    const FLOOR: f32 = -57.0;
     let nch = app.session.active_sequence().map(|q| filmcraft_render::mixer::width_of(q.settings.audio_master)).unwrap_or(2);
     let names: Vec<craft::ui::runtime::env::Label> =
         filmcraft_audio_dsp::channels::Layout::from_channels(nch).names().iter().map(|name| (*name).into()).collect();
@@ -111,12 +202,14 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     );
     let readout = LoudnessReadout { momentary, short_term, integrated, true_peak, true_peak_danger: -1.0 };
     Panel::new("Audio Meters").sizing(craft::ui::contract::Sizing::Fill).show(ui, |ui, _| {
-        MeterBridge::new("Audio Meters", &channels)
-            .automation_key("audioMeters")
-            .names(names.clone())
-            .scale(MeterScale { range: -57.0..=0.0, steps: &[3.0, 6.0, 12.0, 24.0], side: ScaleSide::End })
-            .readout(readout)
-            .sizing(craft::ui::contract::Sizing::Fill)
-            .show(ui);
+        coloured_by_level(ui, &channels, FLOOR, false, |ui| {
+            MeterBridge::new("Audio Meters", &channels)
+                .automation_key("audioMeters")
+                .names(names.clone())
+                .scale(MeterScale { range: FLOOR..=0.0, steps: &[3.0, 6.0, 12.0, 24.0], side: ScaleSide::End })
+                .readout(readout)
+                .sizing(craft::ui::contract::Sizing::Fill)
+                .show(ui);
+        });
     });
 }

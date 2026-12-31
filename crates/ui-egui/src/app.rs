@@ -13,6 +13,7 @@ mod keys;
 mod playback;
 mod prefs;
 mod textures;
+pub(crate) use textures::thumbnail_name;
 mod window;
 
 impl FilmcraftApp {

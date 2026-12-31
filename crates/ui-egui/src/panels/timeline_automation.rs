@@ -1,25 +1,18 @@
 //! Track keyframes in the timeline.
 //!
 //! An audio track can show one of its automation lanes (Volume, Panner, Mute, send levels, insert
-//! parameters) instead of clip keyframes: Show Keyframes in the header's right-click menu picks it.
-//! The lane is drawn across the whole track as a value line with
+//! parameters) instead of clip keyframes. The lane is drawn across the whole track as a value line with
 //! keyframes; its edits go through `mixer.setKeyframe` / `mixer.moveKeyframe` / `mixer.deleteKeyframe`.
 //!
-//! Automation ids: `timeline.track.A1.menu.showKeyframes` (the submenu) with its entries
-//! (`timeline.track.A1.keyframes.<lane>`, `….clip`), `timeline.track.A1.lane` (the line) and
-//! `timeline.track.A1.lane.kf.<n>` (the keys).
+//! Automation ids: `timeline.track.A1.lane` (the line) and `timeline.track.A1.lane.kf.<n>` (the keys).
 
 use craft::timeline::ValueKey;
-use craft::ui::contract::{Props as _, Show as _};
-use craft::ui::menu::MenuItem;
-use egui::Ui;
 use filmcraft_project::mixer::{FADER_MIN_DB, LANE_MUTE, LANE_PAN, LANE_VOLUME, lane_info, parse_fx_lane, send_lane};
-use filmcraft_project::{ParamKind, Track, TrackId};
+use filmcraft_project::{ParamKind, Track};
 use filmcraft_time::Tick;
 
 use super::mixer::{FADER_RANGE, FADER_SCALE};
 use super::timeline::lines::{LineData, sampled};
-use crate::FilmcraftApp;
 use crate::i18n::{I18N, lang};
 
 /// The lanes an audio track can show: (key, label).
@@ -113,43 +106,4 @@ pub(super) fn track_line(tr: &Track, lane: &str, label: &str, end: Tick) -> Opti
     }
     let points = sampled(anchors, |t| position(lane_at(tr, lane, t)));
     Some(LineData { points, keys, name: Some(name), key: format!("timeline.track.{label}.lane") })
-}
-
-/// The rows of the Show Keyframes submenu of `track`'s header menu: Clip Keyframes, then one row per lane of the
-/// track; a pick closes the menu.
-pub(crate) fn header_menu(app: &mut FilmcraftApp, ui: &mut Ui, track: TrackId) {
-    let Some((label, lanes)) = app.session.active_sequence().and_then(|seq| {
-        let tr = seq.audio_tracks.iter().find(|t| t.id == track)?;
-        Some((super::timeline::model::track_label(seq, track)?, lane_options(tr)))
-    }) else {
-        return;
-    };
-    let showing = app.ui.timeline.track_lanes.get(&track.0).cloned();
-    let mut chosen: Option<Option<String>> = None;
-    let clip = MenuItem::new(I18N.t(lang(), "Clip Keyframes").to_owned())
-        .radio_mark(showing.is_none())
-        .automation_key(format!("timeline.track.{label}.keyframes.clip"))
-        .show(ui);
-    if clip.ran {
-        chosen = Some(None);
-    }
-    MenuItem::heading(I18N.t(lang(), "Track Keyframes").to_owned()).show(ui);
-    for (key, name) in &lanes {
-        let row = MenuItem::new(craft::keymap::mnemonic::literal(name))
-            .radio_mark(showing.as_deref() == Some(key.as_str()))
-            .automation_key(format!("timeline.track.{label}.keyframes.{key}"))
-            .show(ui);
-        if row.ran {
-            chosen = Some(Some(key.clone()));
-        }
-    }
-    match chosen {
-        Some(Some(lane)) => {
-            app.ui.timeline.track_lanes.insert(track.0, lane);
-        }
-        Some(None) => {
-            app.ui.timeline.track_lanes.remove(&track.0);
-        }
-        None => {}
-    }
 }

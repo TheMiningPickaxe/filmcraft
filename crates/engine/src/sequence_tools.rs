@@ -245,7 +245,7 @@ fn groups() -> Vec<(&'static str, Vec<CommandSpec>)> {
                     r#"{"time":ticks?,"name":str?,"comment":str?,"color":label_or_hex?,"author":str?}"#,
                     has_seq,
                     |s, p| {
-                        let t = sequence_time_p(s, p, "", "markers.addChapter")?.unwrap_or(s.playhead());
+                        let t = sequence_time_p(s, p, "", "markers.addChapter")?.unwrap_or(s.precise_playhead());
                         let n = s.active_sequence().map(|q| q.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count()).unwrap_or(0) + 1;
                         let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| format!("Chapter {n}"));
                         let id = add_marker(
@@ -1153,7 +1153,7 @@ fn add_marker(s: &mut Session, input: MarkerInput<'_>) -> Result<MarkerId> {
 /// `duration` say otherwise) at the playhead.
 fn add_range_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let rate = s.sequence_rate();
-    let t = sequence_time_p(s, p, "", "markers.addRange")?.unwrap_or(s.playhead());
+    let t = sequence_time_p(s, p, "", "markers.addRange")?.unwrap_or(s.precise_playhead());
     let dur = p
         .get("duration")
         .and_then(Value::as_i64)

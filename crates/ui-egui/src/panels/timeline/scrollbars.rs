@@ -1,5 +1,6 @@
 use super::{Align2, Color32, CursorIcon, Drag, FilmcraftApp, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use filmcraft_project::{Project, Sequence};
+pub(crate) use hot_number::accessible_name;
 use hot_number::{HotNumberOptions, hot_number_numeric};
 
 /// The colours and fonts the sliders draw with: FilmCraft's own dark and light panel palette.
@@ -68,6 +69,8 @@ pub(super) const SCROLLBAR_H: f32 = 17.0;
 const TOP_INDICATOR_ROOM: f32 = 4.0;
 /// The room the position indicator takes on the bar's inner side; the strip is that much shorter without it.
 pub(super) const INDICATOR_ROOM: f32 = 2.0;
+/// What the strip also takes while the track sliders snap, for the position indicator over a slider at the bottom.
+const INDICATOR_CLEAR: f32 = 2.0;
 
 mod calc;
 pub(super) mod geometry;
@@ -81,14 +84,14 @@ mod slider_controls;
 mod timer;
 mod track_sliders;
 mod zoom_bar;
-pub(crate) use host::set_extra_length;
+pub(crate) use host::set_timeline_room;
 pub use host::{BarHost, BarSpec, HostSlots, HostView, bar_on_top, draw_host_bar, position_indicator_on};
 pub(in crate::panels::timeline) use rows::Rows;
 pub use slider_controls::*;
 pub(super) use slider_controls::{release_slider_cursor, slider_cursor_release_target};
 pub use timer::{
-    TimerHost, column_timer, compact_readout, large_timer_reach, set_timer_hidden, small_readout, timeline_shift, timeline_timer, timer_hidden, timer_menu,
-    timer_minimized, timer_settings,
+    SMALL_H, TimerHost, column_timer, compact_readout, digits_height, large_timer_place, large_timer_reach, set_timer_hidden, small_readout, timeline_shift,
+    timer_hidden, timer_menu, timer_minimized, timer_settings,
 };
 pub use track_sliders::set_track_slider_hidden;
 pub(in crate::panels::timeline) use track_sliders::{
@@ -370,7 +373,7 @@ fn settings_scroll_key(menu: &str) -> egui::Id {
 
 /// Parse "#RRGGBB" or "#RGB" into a colour; anything else gives the fallback (hostile project and
 /// control-channel text included).
-fn parse_hex_color(s: &str, fallback: Color32) -> Color32 {
+pub(crate) fn parse_hex_color(s: &str, fallback: Color32) -> Color32 {
     fn parse(s: &str) -> Option<Color32> {
         let t = s.trim().strip_prefix('#').unwrap_or(s.trim()).as_bytes();
         let digit = |c: u8| char::from(c).to_digit(16);
@@ -393,7 +396,7 @@ fn parse_hex_color(s: &str, fallback: Color32) -> Color32 {
 }
 
 /// A colour as "#rrggbb", the shape the setting stores.
-fn hex_color(c: Color32) -> String {
+pub(crate) fn hex_color(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
@@ -471,6 +474,7 @@ fn closest_six(digits: &str) -> String {
 /// Clicking the swatch (a pointing hand) opens the colour picker -- a hue /
 /// saturation wheel, a brightness slider and a hex field, everything live. ONE call draws the row
 /// and runs its picker; copy that one line to add another colour setting anywhere.
+#[derive(Clone, Copy)]
 struct ColorSetting<'a> {
     automation_id: &'a str,
     id: egui::Id,
@@ -523,8 +527,6 @@ fn color_swatch(
     swatch: Rect,
 ) -> (bool, Option<Rect>) {
     let ColorSetting { automation_id, id, label, .. } = setting;
-    let mut changed = false;
-    let mut picker_rect = None;
     let base = parse_hex_color(color, Color32::from_rgb(0x58, 0x95, 0xec));
     let resp = ui.interact(swatch, id, Sense::click());
     auto.add_response(&format!("{automation_id}.swatch"), &resp, &format!("{label} swatch"));
@@ -540,6 +542,24 @@ fn color_swatch(
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(color_open_key(), if open_now { None } else { Some(id) }));
     }
+    color_wheel(ui, auto, menu_rect, color, setting, (swatch, resp.dragged()), |_, _, _, _| false)
+}
+
+/// The picker of a colour setting while it is the open one: the wheel and the hex field, beside `menu_rect`, with
+/// what `extra` adds over the wheel (when it is told `true`) and under the field. `swatch` is what opens and closes it, and whether that is being dragged.
+fn color_wheel(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    menu_rect: Rect,
+    color: &mut String,
+    setting: ColorSetting<'_>,
+    (swatch, swatch_dragged): (Rect, bool),
+    mut extra: impl FnMut(&mut egui::Ui, &mut crate::automation::Registry, &mut String, bool) -> bool,
+) -> (bool, Option<Rect>) {
+    let ColorSetting { automation_id, id, label, .. } = setting;
+    let mut changed = false;
+    let mut picker_rect = None;
+    let open_now = ui.data(|d| d.get_temp::<Option<egui::Id>>(color_open_key())).flatten() == Some(id);
     if !open_now {
         // A closed picker must start from the current setting value when reopened. This also
         // discards text made stale by a Reset click after the picker was closed.
@@ -556,6 +576,7 @@ fn color_swatch(
         let x = if fits_right { right_x } else { (menu_rect.left() - gap - wheel_size.x).max(screen.left()) };
         let y = (swatch.center().y - wheel_size.y * 0.5).clamp(screen.top(), (screen.bottom() - wheel_size.y).max(screen.top()));
         let mut hex_focus = false;
+        let typing = ui.memory(|m| m.has_focus(hex_field(id)));
         let panel = egui::Area::new(id.with("wheel"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
@@ -564,71 +585,13 @@ fn color_swatch(
             .accessible_name(label.to_string())
             .show(ui.ctx(), |ui| {
                 popup_frame(ui.style()).show(ui, |ui| {
-                    // the wheel: hue around the ring, saturation towards the edge. One seamless
-                    // mesh, so it is just colours -- no seams between the parts.
-                    let (slot, resp) = ui.allocate_exact_size(egui::vec2(132.0, 132.0), Sense::click_and_drag());
-                    auto.add_response(&format!("{automation_id}.wheel"), &resp, &format!("{label} color wheel"));
-                    let c = slot.center();
-                    let outer = 62.0;
-                    let mut mesh = egui::Mesh::default();
-                    const ANGLES: usize = 48;
-                    const RINGS: usize = 3;
-                    for ring in 0..=RINGS {
-                        for seg in 0..=ANGLES {
-                            let a = seg as f32 / ANGLES as f32 * std::f32::consts::TAU;
-                            let r = outer * ring as f32 / RINGS as f32;
-                            let col = hsv(seg as f32 / ANGLES as f32 * 360.0, ring as f32 / RINGS as f32, 1.0);
-                            mesh.colored_vertex(c + vec2(a.cos(), a.sin()) * r, col);
-                        }
-                    }
-                    for ring in 0..RINGS {
-                        for seg in 0..ANGLES {
-                            let i = (ring * (ANGLES + 1) + seg) as u32;
-                            let n = ANGLES as u32 + 1;
-                            mesh.add_triangle(i, i + 1, i + n);
-                            mesh.add_triangle(i + 1, i + n + 1, i + n);
-                        }
-                    }
-                    ui.painter().add(egui::Shape::mesh(mesh));
-                    let (h, s) = color_to_hsv(base);
-                    let at = c + vec2(h.to_radians().cos(), h.to_radians().sin()) * (s * outer);
-                    ui.painter().circle_stroke(at, 4.0, Stroke::new(1.5, Color32::WHITE));
-                    if (resp.clicked() || resp.dragged())
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let d = pos - c;
-                        let nh = (d.y.atan2(d.x).to_degrees() + 360.0) % 360.0;
-                        let ns = (d.length() / outer).clamp(0.0, 1.0);
-                        *color = hex_color(hsv(nh, ns, 1.0));
-                        changed = true;
-                    }
-                    // the hex field, centered under the wheel: six digits only -- longer pastes
-                    // are cut to six, shorter ones filled out, both to the closest colour
-                    let mut buf = ui.data(|d| d.get_temp::<String>(id.with("hex"))).unwrap_or_else(|| color.clone());
-                    if changed {
-                        // the wheel or Reset changed the colour outside the field: the stored
-                        // text must follow it, or the field shows the last typed value again
-                        buf = color.clone();
-                        ui.data_mut(|d| d.insert_temp(id.with("hex"), buf.clone()));
-                    }
-                    // the hex field, dead center under the wheel (placed at an exact rect: layout
-                    // alignment refused to centre it)
-                    let (hrow, _) = ui.allocate_exact_size(egui::vec2(132.0, 26.0), Sense::hover());
-                    let field = Rect::from_min_size(pos2(hrow.center().x - 46.0, hrow.center().y - 11.0), egui::vec2(92.0, 22.0));
-                    let edit = ui.put(field, egui::TextEdit::singleline(&mut buf).align(egui::Align2::CENTER_CENTER).char_limit(7));
-                    auto.add_response(&format!("{automation_id}.hex"), &edit, &format!("{label} hex value"));
-                    hex_focus = edit.has_focus();
-                    if edit.changed() {
-                        let digits = normalize_hex_edit(ui.ctx(), edit.id, &mut buf);
-                        ui.data_mut(|d| d.insert_temp(id.with("hex"), buf.clone()));
-                        if !digits.is_empty() {
-                            *color = closest_six(&digits);
-                            changed = true;
-                        }
-                    }
+                    let (wrote, focused) = wheel_contents(ui, auto, color, setting, &mut extra);
+                    changed |= wrote;
+                    hex_focus = focused;
                 });
             });
         auto.add(&format!("{automation_id}.frame"), panel.response.rect, &format!("{label} color picker"));
+        keep_typing(ui, id, typing, panel.response.rect);
         family_push(ui, panel.response.rect);
         picker_rect = Some(panel.response.rect);
         ui.data_mut(|d| {
@@ -639,7 +602,7 @@ fn color_swatch(
         // (wheel drag, the hex field's focus, or simply pointing at the picker).
         let now = ui.input(|i| i.time);
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        let touching = resp.dragged() || hex_focus || pointer.is_some_and(|p| panel.response.rect.contains(p));
+        let touching = swatch_dragged || hex_focus || pointer.is_some_and(|p| panel.response.rect.contains(p));
         if touching {
             ui.data_mut(|d| d.insert_temp(grace_key(), now));
         }
@@ -655,8 +618,229 @@ fn color_swatch(
     (changed, picker_rect)
 }
 
-/// Closes the Label's colour picker, so a tab menu opens with it shut.
-pub(crate) fn close_label_picker(ctx: &egui::Context) {
+/// The hex field of the picker `id`.
+fn hex_field(id: egui::Id) -> egui::Id {
+    id.with("hex-field")
+}
+
+/// A press on the picker's own box at `rect` leaves a hex field that was being typed in (`typing`) with the keyboard:
+/// only Enter, Escape and a press outside the box end the typing.
+fn keep_typing(ui: &egui::Ui, id: egui::Id, typing: bool, rect: Rect) {
+    let pressed = ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()).then(|| i.pointer.interact_pos()).flatten());
+    if typing && pressed.is_some_and(|p| rect.contains(p)) {
+        ui.memory_mut(|m| m.request_focus(hex_field(id)));
+    }
+}
+
+/// The hex field at `at`: six digits only -- longer pastes are cut to six, shorter ones filled out, both to the closest
+/// colour. `moved` says the wheel or Reset just changed the colour. Returns whether typing changed it, and whether the
+/// field has the keyboard.
+fn app_hex(ui: &mut egui::Ui, auto: &mut crate::automation::Registry, at: Rect, color: &mut String, setting: ColorSetting<'_>, moved: bool) -> (bool, bool) {
+    let ColorSetting { automation_id, id, label, .. } = setting;
+    let mut buf = ui.data(|d| d.get_temp::<String>(id.with("hex"))).unwrap_or_else(|| color.clone());
+    if moved {
+        // the wheel or Reset changed the colour outside the field: the stored
+        // text must follow it, or the field shows the last typed value again
+        buf = color.clone();
+        ui.data_mut(|d| d.insert_temp(id.with("hex"), buf.clone()));
+    }
+    let edit = ui.put(at, egui::TextEdit::singleline(&mut buf).id(hex_field(id)).align(egui::Align2::CENTER_CENTER).char_limit(7));
+    // the whole code is taken up as the field is entered, so typing replaces it (a full field takes no more digits)
+    if edit.gained_focus()
+        && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), edit.id)
+    {
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), edit.id);
+    }
+    auto.add_response(&format!("{automation_id}.hex"), &edit, &format!("{label} hex value"));
+    let mut changed = false;
+    if edit.changed() {
+        let digits = normalize_hex_edit(ui.ctx(), edit.id, &mut buf);
+        ui.data_mut(|d| d.insert_temp(id.with("hex"), buf.clone()));
+        if !digits.is_empty() {
+            *color = closest_six(&digits);
+            changed = true;
+        }
+    }
+    if edit.lost_focus() {
+        // left, it shows the colour that was kept, not the part typed
+        ui.data_mut(|d| d.remove_temp::<String>(id.with("hex")));
+    }
+    (changed, edit.has_focus())
+}
+
+/// What a colour picker holds: the wheel and the hex field, with what `extra` adds over the wheel (when it is told
+/// `true`) and under the field. Returns whether the colour changed, and whether the hex field has the keyboard.
+fn wheel_contents(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    color: &mut String,
+    setting: ColorSetting<'_>,
+    extra: &mut impl FnMut(&mut egui::Ui, &mut crate::automation::Registry, &mut String, bool) -> bool,
+) -> (bool, bool) {
+    let ColorSetting { automation_id, label, .. } = setting;
+    let mut changed = false;
+    let base = parse_hex_color(color, Color32::from_rgb(0x58, 0x95, 0xec));
+    changed |= extra(ui, auto, color, true);
+    // the wheel: hue around the ring, saturation towards the edge. One seamless
+    // mesh, so it is just colours -- no seams between the parts.
+    let (slot, resp) = ui.allocate_exact_size(egui::vec2(132.0, 132.0), Sense::click_and_drag());
+    auto.add_response(&format!("{automation_id}.wheel"), &resp, &format!("{label} color wheel"));
+    let c = slot.center();
+    let outer = 62.0;
+    let mut mesh = egui::Mesh::default();
+    const ANGLES: usize = 48;
+    const RINGS: usize = 3;
+    for ring in 0..=RINGS {
+        for seg in 0..=ANGLES {
+            let a = seg as f32 / ANGLES as f32 * std::f32::consts::TAU;
+            let r = outer * ring as f32 / RINGS as f32;
+            let col = hsv(seg as f32 / ANGLES as f32 * 360.0, ring as f32 / RINGS as f32, 1.0);
+            mesh.colored_vertex(c + vec2(a.cos(), a.sin()) * r, col);
+        }
+    }
+    for ring in 0..RINGS {
+        for seg in 0..ANGLES {
+            let i = (ring * (ANGLES + 1) + seg) as u32;
+            let n = ANGLES as u32 + 1;
+            mesh.add_triangle(i, i + 1, i + n);
+            mesh.add_triangle(i + 1, i + n + 1, i + n);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    let (h, s) = color_to_hsv(base);
+    let at = c + vec2(h.to_radians().cos(), h.to_radians().sin()) * (s * outer);
+    ui.painter().circle_stroke(at, 4.0, Stroke::new(1.5, Color32::WHITE));
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let d = pos - c;
+        let nh = (d.y.atan2(d.x).to_degrees() + 360.0) % 360.0;
+        let ns = (d.length() / outer).clamp(0.0, 1.0);
+        *color = hex_color(hsv(nh, ns, 1.0));
+        changed = true;
+    }
+    // the hex field, dead center under the wheel (placed at an exact rect: layout
+    // alignment refused to centre it)
+    let (hrow, _) = ui.allocate_exact_size(egui::vec2(132.0, 26.0), Sense::hover());
+    let field = Rect::from_min_size(pos2(hrow.center().x - 46.0, hrow.center().y - 11.0), egui::vec2(92.0, 22.0));
+    let (typed, hex_focus) = app_hex(ui, auto, field, color, setting, changed);
+    changed |= typed;
+    changed |= extra(ui, auto, color, false);
+    (changed, hex_focus)
+}
+
+/// What the picker of a track's colour strip was asked to keep.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum StripChange {
+    Set(String, u8),
+    /// Back to the track's own colour, as before the strip was touched.
+    Reset,
+}
+
+/// The picker of a track's colour strip: the colour settings' wheel and hex field, with Reset over them and the strip's
+/// opacity under them. A click on `strip` opens and closes it (`picking`); gives back whether it is open, and what to
+/// keep when something was changed.
+pub(crate) fn strip_picker(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    (track, strip): (u64, Rect),
+    (shown, opacity): (Color32, u8),
+    picking: StripClick,
+) -> (bool, Option<StripChange>) {
+    let id = host::id("timeline-track-strip-color").with(track);
+    let open = ui.data(|d| d.get_temp::<Option<egui::Id>>(color_open_key())).flatten() == Some(id);
+    match picking {
+        StripClick::Open => {
+            ui.data_mut(|d| {
+                d.insert_temp(color_open_key(), Some(id));
+                d.remove_temp::<String>(id.with("hex"));
+            });
+        }
+        StripClick::Close => {
+            ui.data_mut(|d| d.insert_temp(color_open_key(), None::<egui::Id>));
+        }
+        StripClick::None if !open => return (false, None),
+        StripClick::None => {}
+    }
+    let mut color = hex_color(shown);
+    let mut percent = f64::from(opacity);
+    let label = tl!("Track color");
+    let setting = ColorSetting { automation_id: "timeline.stripColor", id, label, default: "" };
+    let mut reset = false;
+    let (changed, _) = color_wheel(ui, auto, strip, &mut color, setting, (strip, false), |ui, auto, _, over| {
+        if over {
+            reset = reset_row(ui, auto);
+            return false;
+        }
+        opacity_row(ui, auto, &mut percent)
+    });
+    let open = ui.data(|d| d.get_temp::<Option<egui::Id>>(color_open_key())).flatten() == Some(id);
+    if reset {
+        // the field must show the colour gone back to, not the one typed
+        ui.data_mut(|d| d.remove_temp::<String>(id.with("hex")));
+        return (open, Some(StripChange::Reset));
+    }
+    (open, changed.then(|| StripChange::Set(color, percent.round().clamp(0.0, 100.0) as u8)))
+}
+
+/// The Reset button in the middle over the wheel. Returns whether it was clicked.
+fn reset_row(ui: &mut egui::Ui, auto: &mut crate::automation::Registry) -> bool {
+    let (row, _) = ui.allocate_exact_size(egui::vec2(132.0, 26.0), Sense::hover());
+    let button = ui.put(Rect::from_center_size(row.center(), egui::vec2(64.0, 20.0)), egui::Button::new(tl!("Reset")));
+    auto.add_response("timeline.stripColor.reset", &button, tl!("Reset"));
+    button.clicked()
+}
+
+/// The colour wheel and hex field of a marker, the same as the colour settings' picker, beside the marker's menu at
+/// `menu`, level with its "Color:" row at `row`; `toggle` is that row being clicked. Gives back the colour when it was
+/// changed, and the picker's rect while it is open.
+pub(crate) fn marker_picker(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    (marker, menu, row): (u64, Rect, Rect),
+    shown: Color32,
+    toggle: bool,
+) -> (Option<String>, Option<Rect>) {
+    let id = host::id("timeline-marker-color").with(marker);
+    if toggle {
+        let open = ui.data(|d| d.get_temp::<Option<egui::Id>>(color_open_key())).flatten() == Some(id);
+        ui.data_mut(|d| d.insert_temp(color_open_key(), (!open).then_some(id)));
+    }
+    let mut color = hex_color(shown);
+    let setting = ColorSetting { automation_id: "timeline.markerColor", id, label: tl!("Marker color"), default: "" };
+    let (changed, rect) = color_wheel(ui, auto, menu, &mut color, setting, (row, false), |_, _, _, _| false);
+    (changed.then_some(color), rect)
+}
+
+/// "Opacity:" and the number dragged or typed beside it, on one line, the two together in the middle under the hex
+/// field. Returns whether the number changed.
+fn opacity_row(ui: &mut egui::Ui, auto: &mut crate::automation::Registry, percent: &mut f64) -> bool {
+    const FIELD: egui::Vec2 = egui::vec2(46.0, 20.0);
+    const GAP: f32 = 4.0;
+    let text = format!("{}:", tl!("Opacity"));
+    let font = ui.style().drag_value_text_style.resolve(ui.style());
+    let name = ui.painter().layout_no_wrap(text, font, ui.visuals().text_color());
+    let (row, _) = ui.allocate_exact_size(egui::vec2(132.0, 24.0), Sense::hover());
+    let left = row.center().x - (name.size().x + GAP + FIELD.x) / 2.0;
+    let field = Rect::from_min_size(pos2(left + name.size().x + GAP, row.center().y - FIELD.y / 2.0), FIELD);
+    ui.painter().galley(pos2(left, row.center().y - name.size().y / 2.0), name, ui.visuals().text_color());
+    let number = ui.put(field, egui::DragValue::new(percent).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%"));
+    auto.add_response("timeline.stripColor.opacity", &number, tl!("Opacity"));
+    number.changed()
+}
+
+/// What a press on a track's colour strip asked of its picker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StripClick {
+    Open,
+    Close,
+    None,
+}
+
+/// Closes whatever colour picker is open, so a menu opens with its own shut.
+pub(crate) fn close_color_picker(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(color_open_key(), None::<egui::Id>));
 }
 
@@ -729,6 +913,11 @@ fn settings_heading_with_hint_center(ui: &mut egui::Ui, t: &Tokens, label: &str,
     let right = r.center().x + galley.size().x / 2.0;
     ui.painter().galley(pos2(r.center().x - galley.size().x / 2.0, r.center().y - galley.size().y / 2.0), galley, t.text);
     setting_hint_at(ui, pos2(hint_center_x.unwrap_or(right + slider_controls::HINT_AT), r.center().y), hint);
+}
+
+/// The question mark that explains a setting whose words end at `right`, on the line through `y`.
+pub(crate) fn setting_hint_after(ui: &egui::Ui, right: f32, y: f32, text: &str) {
+    setting_hint_at(ui, pos2(right + slider_controls::HINT_AT, y), text);
 }
 
 /// An immediate, non-interactive hint: it exists only while the question mark is hovered.
@@ -1046,6 +1235,9 @@ pub(super) fn timeline_scrollbar_placement(app: &FilmcraftApp) -> TimelineScroll
         // the strip gives the indicator's room back to the Timeline while the indicator is off
         (false, false) => SCROLLBAR_H - INDICATOR_ROOM,
     };
+    // A snapped track slider ends the panes on a track's line: the indicator over the slider then needs its room in
+    // full, or it lies over that track.
+    let clear = if ui_state.track_slider_snap && ui_state.slider_minimap && ui_state.show_position_indicator { INDICATOR_CLEAR } else { 0.0 };
     TimelineScrollbarPlacement {
         bar_hidden,
         tracks_hidden,
@@ -1053,7 +1245,7 @@ pub(super) fn timeline_scrollbar_placement(app: &FilmcraftApp) -> TimelineScroll
         side_off,
         bar_top,
         top_off: if bar_top { strip_h } else { 0.0 },
-        bottom_off: if !bar_hidden && !bar_top { strip_h } else { 0.0 },
+        bottom_off: if !bar_hidden && !bar_top { strip_h + clear } else { 0.0 },
     }
 }
 

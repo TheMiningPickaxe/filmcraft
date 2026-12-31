@@ -28,11 +28,16 @@ struct Spot {
 
 impl Spot {
     fn of_hover<P>(hover: &DropHover<'_, P>) -> Self {
-        Spot { track: hover.track, new_track: hover.new_track, at: hover.at, cmd: hover.mods.cmd }
+        Spot { track: hover.track, new_track: hover.new_track, at: hover.at, cmd: hover.mods.cmd }.past_the_tracks()
     }
 
     fn of_drop<P>(drop: &TimelineDrop<P>) -> Self {
-        Spot { track: drop.track, new_track: drop.new_track, at: drop.at, cmd: drop.mods.cmd }
+        Spot { track: drop.track, new_track: drop.new_track, at: drop.at, cmd: drop.mods.cmd }.past_the_tracks()
+    }
+
+    /// The stand-in row under the last audio track is the room past it: a drop there adds a track.
+    fn past_the_tracks(self) -> Self {
+        if self.track.is_some_and(|track| track.0 == super::model::FREE_ROW) { Spot { track: None, new_track: Some(LaneKind::Audio), ..self } } else { self }
     }
 }
 

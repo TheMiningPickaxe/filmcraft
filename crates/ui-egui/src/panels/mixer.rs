@@ -559,7 +559,9 @@ fn strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, cx: &mut Ctx<'_>, id: TrackI
                 }
             },
             |ui| {
-                MeterBridge::new("Meter", &levels).scale(meter_scale()).clip_light(-0.1).automation_key(format!("{key}.meter")).show(ui);
+                super::meters::coloured_by_level(ui, &levels, *meter_scale().range.start(), true, |ui| {
+                    MeterBridge::new("Meter", &levels).scale(meter_scale()).clip_light(-0.1).automation_key(format!("{key}.meter")).show(ui);
+                });
             },
         ))
         .value(|ui, _| {
@@ -873,7 +875,13 @@ fn clip_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, acts: &std::cell::RefCe
             },
             |ui| {
                 // The meter takes the strip's width past the fader, as production's Clip Mixer drew it.
-                MeterBridge::new("Meter", &levels).clip_light(-0.1).sizing(craft::ui::contract::Sizing::Fill).automation_key(format!("{key}.meter")).show(ui);
+                super::meters::coloured_by_level(ui, &levels, -60.0, true, |ui| {
+                    MeterBridge::new("Meter", &levels)
+                        .clip_light(-0.1)
+                        .sizing(craft::ui::contract::Sizing::Fill)
+                        .automation_key(format!("{key}.meter"))
+                        .show(ui);
+                });
             },
         ))
         .value(|ui, _| {

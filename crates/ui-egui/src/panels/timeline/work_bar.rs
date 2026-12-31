@@ -69,7 +69,7 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, ax
         (x(range.start), x(range.end()))
     };
     restyle(&ctx, layer, from, span(area), place);
-    lift_head(&ctx, layer, from, axis.x_of(app.shown_playhead(), lane_left), band.min.y + 2.0, rows_top);
+    let head = lift_head(&ctx, layer, from, band.min.y + 2.0, place);
 
     // the press and the drag, over the band as it stood before this pass moved it
     let (x0, x1) = span(area);
@@ -139,8 +139,8 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, ax
     }
 
     paint(app, ui, band, span(shown));
-    // the playhead's line runs through the band
-    let x = axis.x_of(app.shown_playhead(), lane_left);
+    // the playhead's line runs through the band, under the head as the widget drew it
+    let x = head.unwrap_or_else(|| axis.x_of(app.shown_playhead(), lane_left));
     if (lane_left..=right).contains(&x) {
         let t = scrollbars::Tokens::for_dark(app.ui.dark);
         ui.painter().line_segment([pos2(x, band.min.y - 2.0), pos2(x, rows_top)], egui::Stroke::new(1.0, t.playhead));
@@ -198,17 +198,22 @@ fn restyle(ctx: &egui::Context, layer: egui::LayerId, from: usize, (x0, x1): (f3
     });
 }
 
-/// Moves the playhead's head, which reaches down to the tracks, to end at `bottom`: on the band's top edge.
-fn lift_head(ctx: &egui::Context, layer: egui::LayerId, from: usize, playhead_x: f32, bottom: f32, rows_top: f32) {
+/// Moves the playhead's head, which reaches down to the tracks, to end at `bottom`: on the band's top edge. Gives the
+/// head's middle. The head is the ruler's only filled outline there, and is taken wherever the widget drew it: during a
+/// scrub it stands ahead of the playhead the app still shows.
+fn lift_head(ctx: &egui::Context, layer: egui::LayerId, from: usize, bottom: f32, place: Place) -> Option<f32> {
+    let Place { lane_left, right, rows_top, .. } = place;
     ctx.graphics_mut(|graphics| {
         let list = graphics.entry(layer);
         let head: Vec<(usize, egui::Rect)> = list
             .all_entries()
             .enumerate()
             .skip(from)
+            .filter(|(_, clipped)| matches!(clipped.shape, egui::Shape::Mesh(_)))
             .map(|(at, clipped)| (at, clipped.shape.visual_bounding_rect()))
             .filter(|(_, r)| {
-                (r.center().x - playhead_x).abs() < 3.0
+                // over the lanes: the toolbar beside the ruler has filled shapes of its own at this height
+                (lane_left - 1.0..=right).contains(&r.center().x)
                     && (4.0..=24.0).contains(&r.width())
                     && (6.0..=24.0).contains(&r.height())
                     && r.min.y >= rows_top - RULER_ROWS_H
@@ -216,6 +221,7 @@ fn lift_head(ctx: &egui::Context, layer: egui::LayerId, from: usize, playhead_x:
                     && r.max.y > bottom
             })
             .collect();
+        let middle = head.first().map(|(_, r)| r.center().x);
         for (at, r) in head {
             let up = egui::vec2(0.0, bottom - r.max.y);
             list.mutate_shape(egui::layers::ShapeIdx(at), |clipped| {
@@ -223,7 +229,8 @@ fn lift_head(ctx: &egui::Context, layer: egui::LayerId, from: usize, playhead_x:
                 clipped.clip_rect = clipped.clip_rect.translate(up);
             });
         }
-    });
+        middle
+    })
 }
 
 fn paint(app: &FilmcraftApp, ui: &egui::Ui, band: Rect, (x0, x1): (f32, f32)) {

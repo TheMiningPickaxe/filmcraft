@@ -89,7 +89,7 @@ Thumbnails: `off`, `head`, `headAndTail` or `continuous`.
 **Project Timeline slider settings.** `ui.set {timelineSettings: {smoothAnimations?, maxZoomLevel?, zoomBarHidden?, timeUnits?}}`
 sets project-scoped slider options. `smoothAnimations` and `zoomBarHidden` must be booleans;
 `maxZoomLevel` is the smallest visible duration in seconds and must be finite from 0.05 through
-3; `timeUnits` is `"frames"`, `"milliseconds"` or `"audioSamples"`, what the Timeline counts time in. Unknown keys, wrong types and out-of-range values return an error without applying any of the
+3 in frames, an eighth of that range in milliseconds and a 400th of it in audio samples; `timeUnits` is `"frames"`, `"milliseconds"` or `"audioSamples"`, what the Timeline counts time in. Unknown keys, wrong types and out-of-range values return an error without applying any of the
 `timelineSettings` patch. `ui.inspect.timelineSettings` reads back these values as
 `{smoothAnimations, maxZoomLevel, zoomBarHidden, timeUnits, show_position_indicator}`. In the `ui.set.timeline`
 object, `positionIndicator` maps to the serialized project setting `show_position_indicator`.
@@ -139,7 +139,7 @@ both take a gesture's `merge` key and `begin`, so a drag is one undo step);
 `effects.setDefaultTransition`. UI ids: `mixer.<A1|S1|Mix>.<fader|value|pan|panValue|mode|mute|solo|
 record|soloSafe|output|input|fx.<n>|send.<n>|meter|name>` (popup entries below them, e.g.
 `mixer.A1.mode.Touch`, `mixer.A1.fx.0.studio_reverb`), `mixer.showEffects`, `mixer.transport.<cmd>`,
-`clipMixer.A1.<fader|pan|mute|solo|keyframe|value>`, `timeline.track.A1.menu.showKeyframes` (right-click the track header), `timeline.track.A1.keyframes.<lane|clip>`,
+`clipMixer.A1.<fader|pan|mute|solo|keyframe|value>`,
 `timeline.track.A1.lane[.kf.<n>]`, `audioGain.mode.<set|adjust|normalizeMax|normalizeAll>`, `audioGain.<ok|cancel|peak>`.
 
 `captions.select {captions, add?, toggle?}`: `toggle` takes a selected caption out of the selection and puts

@@ -2,7 +2,7 @@
 //! through-edit mark, the empty end of a nest and the duplicate frame stripes, over the fill and name the clip lane draws.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::host::queue::Priority;
@@ -17,6 +17,7 @@ use filmcraft_time::{Tick, TimeRange};
 
 use super::waveforms::{self, Lane, Repaint};
 use crate::FilmcraftApp;
+use crate::app::thumbnail_name;
 use crate::panels::labels;
 
 /// The colours of the duplicate frame stripes, one per master clip with duplicate frames, in the order the clips appear
@@ -53,9 +54,12 @@ type ThumbKey = (ItemId, Tick, u32);
 #[derive(Default)]
 pub struct ThumbWants {
     wanted: RefCell<Vec<ThumbKey>>,
-    /// What the last pump found for each tile wanted before it: the texture, or `None` while the frame is decoded
-    /// (the frame server repaints when it arrives).
-    shown: HashMap<ThumbKey, Option<egui::TextureId>>,
+    /// The tiles the last pump asked for: their frames are uploaded or being decoded (the frame server repaints when
+    /// one arrives).
+    asked: HashSet<ThumbKey>,
+    /// Every picture a pump has uploaded that is still held, by item and frame number. A tile whose own frame is not
+    /// in yet shows the nearest one, so a clip's thumbnails do not blink while a zoom or a scroll asks for new frames.
+    held: HashMap<ItemId, BTreeMap<i64, egui::TextureId>>,
 }
 
 impl ThumbWants {
@@ -64,20 +68,27 @@ impl ThumbWants {
         *self = ThumbWants::default();
     }
 
-    /// Notes that this pass shows tile `key`, and gives its texture once a pump has uploaded it. A tile no pump has
-    /// seen yet asks for another pass, so the pump can fetch it.
-    fn want(&self, ctx: &egui::Context, key: ThumbKey) -> Option<egui::TextureId> {
+    /// Notes that this pass shows tile `key`, frame number `frame` of its item, and gives the picture of that frame,
+    /// or of the nearest one held until it is uploaded. A tile no pump has seen yet asks for another pass, so the pump
+    /// can fetch it.
+    fn want(&self, ctx: &egui::Context, key: ThumbKey, frame: i64) -> Option<egui::TextureId> {
         let mut wanted = self.wanted.borrow_mut();
         if !wanted.contains(&key) {
             wanted.push(key);
         }
-        match self.shown.get(&key) {
-            Some(texture) => *texture,
-            None => {
-                ctx.request_repaint();
-                None
-            }
+        if !self.asked.contains(&key) {
+            ctx.request_repaint();
         }
+        self.nearest(key.0, frame)
+    }
+
+    /// The picture held of `item` closest to frame number `frame`.
+    fn nearest(&self, item: ItemId, frame: i64) -> Option<egui::TextureId> {
+        let held = self.held.get(&item)?;
+        let before = held.range(..=frame).next_back();
+        let after = held.range(frame..).next();
+        let distance = |at: &i64| at.abs_diff(frame);
+        before.into_iter().chain(after).min_by_key(|(at, _)| distance(at)).map(|(_, texture)| *texture)
     }
 }
 
@@ -145,12 +156,21 @@ impl DuplicateCache {
 pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
     waveforms::pump_peaks(app, ctx);
     let wanted = app.tl.thumbs.wanted.take();
-    let mut shown = HashMap::with_capacity(wanted.len());
-    for key in wanted {
-        let texture = app.thumbnail(ctx, key.0, key.1, key.2).map(|(texture, _)| texture);
-        shown.insert(key, texture);
+    let mut held = std::mem::take(&mut app.tl.thumbs.held);
+    for &(item, at, width) in &wanted {
+        if let Some((texture, _)) = app.thumbnail(ctx, item, at, width)
+            && let Some(frame) = frame_number(app, item, at)
+        {
+            held.entry(item).or_default().insert(frame, texture);
+        }
     }
-    app.tl.thumbs.shown = shown;
+    // the uploads above may have freed the least used textures
+    held.retain(|item, frames| {
+        frames.retain(|frame, texture| app.texture_existing(&thumbnail_name(*item, *frame, THUMBNAIL_WIDTH)).is_some_and(|(id, _)| id == *texture));
+        !frames.is_empty()
+    });
+    app.tl.thumbs.held = held;
+    app.tl.thumbs.asked = wanted.into_iter().collect();
     let cache = &mut app.tl.duplicates;
     if let Some(queue) = cache.lane.ready(ctx) {
         // without threads (wasm32) the queue runs nothing by itself: one job a pass
@@ -238,6 +258,11 @@ fn tile_frame(app: &FilmcraftApp, it: &TrackItem, rate: filmcraft_time::FrameRat
         .unwrap_or((it.item, at))
 }
 
+/// The frame number of `item` at media time `at`, as its thumbnail is kept under.
+fn frame_number(app: &FilmcraftApp, item: ItemId, at: Tick) -> Option<i64> {
+    app.session.project.item(item).map(|it| it.frame_rate().frame_at(at))
+}
+
 /// Video thumbnails under the name band: the head frame, head and tail, or frames side by side across the clip (Show
 /// Video Thumbnails in the wrench menu).
 fn thumbnails(app: &FilmcraftApp, cx: &ContentPainterCx<'_>, face: &ClipFace, it: &TrackItem, rate: filmcraft_time::FrameRate, visible: Rect) {
@@ -266,7 +291,8 @@ fn thumbnails(app: &FilmcraftApp, cx: &ContentPainterCx<'_>, face: &ClipFace, it
     cx.clipped(th.intersect(visible), |cx| {
         for (x, w, offset) in tiles {
             let (item, at) = tile_frame(app, it, rate, offset);
-            if let Some(texture) = app.tl.thumbs.want(cx.painter.ctx(), (item, at, THUMBNAIL_WIDTH)) {
+            let Some(frame) = frame_number(app, item, at) else { continue };
+            if let Some(texture) = app.tl.thumbs.want(cx.painter.ctx(), (item, at, THUMBNAIL_WIDTH), frame) {
                 cx.picture(texture, Rect::from_min_size(pos2(x, th.min.y), vec2(w, th.height())), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 0.0);
             }
         }
@@ -282,6 +308,32 @@ fn fx_badge_ink(tokens: &craft::theme::Tokens, standard: bool, fill: craft::them
     use craft::theme::{Opacity, ensure_contrast, over, text_contrast_min};
     let ink = if standard { tokens.color.status.warn.solid } else { over(tokens.color.text.on_strong.faded(Opacity::SECONDARY), fill) };
     ensure_contrast(ink, fill, text_contrast_min(contrast))
+}
+
+/// Takes away the names the lanes cut so far that not even the dots standing for the rest fit: they would hang out of
+/// their clips. `from` is where the widget's shapes begin in `layer`.
+pub(super) fn drop_overflowing_names(ctx: &egui::Context, layer: egui::LayerId, from: usize, lanes: Rect) {
+    fn overflows(shape: &Shape, lanes: Rect) -> bool {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().any(|shape| overflows(shape, lanes)),
+            Shape::Text(text) => text.galley.elided && text.galley.size().x > text.galley.job.wrap.max_width + 0.5 && lanes.contains(text.pos),
+            _ => false,
+        }
+    }
+    fn drop(shape: &mut Shape, lanes: Rect) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter_mut().for_each(|shape| drop(shape, lanes)),
+            _ if overflows(shape, lanes) => *shape = Shape::Noop,
+            _ => {}
+        }
+    }
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let hanging: Vec<usize> = list.all_entries().enumerate().skip(from).filter(|(_, clipped)| overflows(&clipped.shape, lanes)).map(|(at, _)| at).collect();
+        for at in hanging {
+            list.mutate_shape(egui::layers::ShapeIdx(at), |clipped| drop(&mut clipped.shape, lanes));
+        }
+    });
 }
 
 /// Paints what a clip carries over the fill and name its lane draws: `face` is the lane's split of the body, `visible`
@@ -306,7 +358,8 @@ pub(super) fn paint(app: &FilmcraftApp, cx: &ContentPainterCx<'_>, face: &ClipFa
             && w > 3.0
             && let Some(peaks) = app.tl.peaks.peaks_for(app, Some(cx.painter.ctx()), it.item, it.audio_stream)
         {
-            waveforms::paint(cx, face, visible, it, peaks, app.ui.extras.dynamic_waveforms, app.ui.timeline.rectified_waveforms);
+            let fine = app.tl.peaks.fine(app, cx.painter.ctx(), face, visible, it);
+            waveforms::paint(cx, face, visible, it, peaks, (app.ui.extras.dynamic_waveforms, app.ui.timeline.rectified_waveforms), fine.as_ref());
         }
         let sx = cx.style_cx();
         let tokens = &sx.tokens;

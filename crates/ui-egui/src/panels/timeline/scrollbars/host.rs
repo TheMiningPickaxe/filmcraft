@@ -81,12 +81,12 @@ impl BarHost {
 thread_local! {
     static CURRENT: Cell<BarHost> = const { Cell::new(BarHost::Timeline) };
     static PLAYHEAD: Cell<Option<f64>> = const { Cell::new(None) };
-    static EXTRA_LENGTH: Cell<f64> = const { Cell::new(0.0) };
+    static TIMELINE_ROOM: Cell<f64> = const { Cell::new(600.0) };
 }
 
-/// The time added past the shown sequence's end with the Timeline's length button, set by the Timeline each pass.
-pub(crate) fn set_extra_length(seconds: f64) {
-    EXTRA_LENGTH.with(|e| e.set(if seconds.is_finite() { seconds.max(0.0) } else { 0.0 }));
+/// How far past the shown sequence's end the Timeline reaches, set by the Timeline each pass.
+pub(crate) fn set_timeline_room(seconds: f64) {
+    TIMELINE_ROOM.with(|room| room.set(if seconds.is_finite() { seconds.max(0.0) } else { 600.0 }));
 }
 
 /// The host whose bar is drawing right now (the Timeline's outside any host bar).
@@ -101,7 +101,7 @@ pub(super) fn playhead(session: &filmcraft_engine::Session) -> f64 {
 
 /// How far past the end of its range a host's view may reach.
 pub(super) fn extent_pad() -> f64 {
-    if current() == BarHost::Timeline { 600.0 + EXTRA_LENGTH.with(Cell::get) } else { 0.0 }
+    if current() == BarHost::Timeline { TIMELINE_ROOM.with(Cell::get) } else { 0.0 }
 }
 
 /// The shortest extent a view can have: a monitor or clip with no length still has a bar to draw.

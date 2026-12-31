@@ -1115,7 +1115,8 @@ fn route_command(
             if id != "view.zoomToSequence" && app.session.state.timeline_ui.playhead_centering {
                 crate::panels::timeline::begin_centred_zoom(app, ctx);
             }
-            let fired = craft::ui::runtime::commands::fire(ctx, command, craft::ui::runtime::commands::FireSource::Menu);
+            let fired = crate::panels::timeline::zoom_past_widget(app, id)
+                || craft::ui::runtime::commands::fire(ctx, command, craft::ui::runtime::commands::FireSource::Menu);
             if !fired {
                 return Err("there is no Timeline to zoom".into());
             }

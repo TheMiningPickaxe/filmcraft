@@ -70,8 +70,8 @@ pub mod timeline;
 pub mod timeline_automation;
 pub mod timeline_volume;
 pub mod tools;
-pub(crate) mod tracker;
 pub(crate) mod track_dialogs;
+pub(crate) mod tracker;
 pub mod transform_handles;
 pub mod transition_controls;
 pub mod trim_monitor;
@@ -228,6 +228,7 @@ fn show_panel(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: egu
 pub(crate) mod transcript_cache;
 
 pub mod custom_colors;
+pub mod marker_dialog;
 pub mod marker_menu;
 pub mod marker_properties;
 pub mod source_drag;

@@ -47,6 +47,7 @@ struct Interface {
     follow: bool,
     split: f32,
     header_w: f32,
+    headers_hidden: bool,
     effect_controls_split: f32,
     show_scopes: bool,
     play_after_render: bool,
@@ -94,7 +95,6 @@ impl Interface {
         let mut timeline_settings = state.timeline_ui.clone();
         timeline_settings.clip_lengths.clear();
         timeline_settings.track_scales.clear();
-        timeline_settings.extra_lengths.clear();
         timeline_settings.tab_labels.clear();
         timeline_settings.sequence_displays.clear();
         let timeline = &ui.timeline;
@@ -117,6 +117,7 @@ impl Interface {
             follow: timeline.follow,
             split: timeline.split,
             header_w: timeline.header_w,
+            headers_hidden: timeline.headers_hidden,
             effect_controls_split: ui.effect_controls_split,
             show_scopes: ui.show_scopes,
             play_after_render: ui.play_after_render,
@@ -134,7 +135,6 @@ impl Interface {
         let mut settings = self.timeline_settings.clone().checked();
         settings.clip_lengths = std::mem::take(&mut state.timeline_ui.clip_lengths);
         settings.track_scales = std::mem::take(&mut state.timeline_ui.track_scales);
-        settings.extra_lengths = std::mem::take(&mut state.timeline_ui.extra_lengths);
         settings.tab_labels = std::mem::take(&mut state.timeline_ui.tab_labels);
         settings.sequence_displays = std::mem::take(&mut state.timeline_ui.sequence_displays);
         state.timeline_ui = settings;
@@ -159,6 +159,7 @@ impl Interface {
         timeline.split = size(self.split, 0.0, 1.0, 0.5);
         timeline.header_w =
             size(self.header_w, crate::panels::timeline::headers::LEAST, crate::panels::timeline::headers::FULL, crate::panels::timeline::headers::FULL);
+        timeline.headers_hidden = self.headers_hidden;
         ui.effect_controls_split = size(self.effect_controls_split, 0.0, 4000.0, 0.0);
         ui.show_scopes = self.show_scopes;
         ui.play_after_render = self.play_after_render;

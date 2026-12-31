@@ -2,6 +2,7 @@
 //! Effect Controls. A small cog beside the readout (and a right click on it or on the cog) opens a menu with Minimize and Hide Timer;
 //! hiding a timer opens the window that says how to bring it back, as hiding a slider does.
 
+use super::super::headers::HEAD_GAP;
 use super::{Align2, Color32, FilmcraftApp, Pos2, Rect, Sense, Tokens, popup_corner, popup_frame, pos2, settings_pill_row, vec2};
 use filmcraft_project::TimelineUiSettings;
 
@@ -93,11 +94,12 @@ pub fn set_timer_hidden(app: &mut FilmcraftApp, ctx: &egui::Context, host: Timer
 /// The cog stands a fixed way from the readout's end (`small`: the minimized readout, with a smaller cog), so it never moves
 /// with the digits.
 pub fn timer_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, timer: Rect, small: bool) {
-    timer_menu(app, ui, host, timer, small, true);
+    timer_menu(app, ui, host, timer, small, true, true);
 }
 
-/// [`timer_settings`], with the cog left out where there is no room for it: the readout's right click stays.
-pub fn timer_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, timer: Rect, small: bool, with_cog: bool) {
+/// [`timer_settings`], with the cog left out where there is no room for it (the readout's right click stays), and
+/// Minimize left out where there is no room for the large readout, which minimizes it whatever the setting says.
+pub fn timer_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, timer: Rect, small: bool, with_cog: bool, can_minimize: bool) {
     const MENU_W: f32 = super::super::ruler_markers::UNITS_ROW_W;
     const ROW_H: f32 = 30.0;
     let ctx = ui.ctx().clone();
@@ -135,9 +137,10 @@ pub fn timer_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, ti
     let Some(at) = open else { return };
     let frame = popup_frame(ui.style());
     // the menu is placed by its measured size; the very first drawing is invisible, so it never shows in a wrong place
-    let size_key = egui::Id::unique(("timer-settings-size", key));
+    let size_key = egui::Id::unique(("timer-settings-size", key, can_minimize));
     let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_key));
-    let size = measured.unwrap_or_else(|| vec2(MENU_W, ROW_H * 2.0 + 42.0) + frame.total_margin().sum());
+    let rows = if can_minimize { 2.0 } else { 1.0 };
+    let size = measured.unwrap_or_else(|| vec2(MENU_W, ROW_H * rows + 42.0) + frame.total_margin().sum());
     let corner = popup_corner(at, size, ctx.content_rect());
     let mut hide = false;
     let shown =
@@ -156,12 +159,14 @@ pub fn timer_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, ti
                     ui.painter().text(row.center(), Align2::CENTER_CENTER, tl!("Hide Timer"), Tokens::ui(11.5), Color32::from_rgb(0xf8, 0x7e, 0x7a));
                     app.auto.add(&format!("{key}.settings.hide"), row, tl!("Hide Timer"));
                     hide = hide_resp.clicked();
-                    let minimized = host.minimized(&app.session.state.timeline_ui);
-                    let pill = settings_pill_row(ui, &t, MENU_W, tl!("Minimize"), egui::Id::unique(("timer-minimize", key)), minimized, None);
-                    app.auto.add(&format!("{key}.settings.minimize"), pill.rect, tl!("Minimize"));
-                    if pill.clicked() {
-                        host.set_minimized(&mut app.session.state.timeline_ui, !minimized);
-                        app.session.project_view_changed();
+                    if can_minimize {
+                        let minimized = host.minimized(&app.session.state.timeline_ui);
+                        let pill = settings_pill_row(ui, &t, MENU_W, tl!("Minimize"), egui::Id::unique(("timer-minimize", key)), minimized, None);
+                        app.auto.add(&format!("{key}.settings.minimize"), pill.rect, tl!("Minimize"));
+                        if pill.clicked() {
+                            host.set_minimized(&mut app.session.state.timeline_ui, !minimized);
+                            app.session.project_view_changed();
+                        }
                     }
                     ui.separator();
                     super::super::ruler_markers::units_row(app, ui, MENU_W, &format!("{key}.settings.units"));
@@ -190,7 +195,7 @@ pub fn timer_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, host: TimerHost, ti
 }
 
 /// The height of a minimized timer's readout, and its font.
-const SMALL_H: f32 = 13.0;
+pub const SMALL_H: f32 = 13.0;
 const SMALL_FONT: f32 = 10.5;
 
 /// The cog's distance from the end of a large readout and of a small one, and the room a minimized readout always takes
@@ -222,8 +227,6 @@ pub fn small_readout(ui: &mut egui::Ui, dark: bool, text: String) -> Rect {
 struct TimerPlace {
     offset: egui::Vec2,
     size: egui::Vec2,
-    /// The top of the toolbar under the readout, down from the widget's corner.
-    toolbar_top: f32,
     /// The top of the ruler's row of classic marker flags, down from the widget's corner; 0 with compact markers.
     flags_top: f32,
     /// Whether the panel stood with compact markers: the two marker looks lay the ruler out differently.
@@ -240,22 +243,28 @@ fn shift_key() -> egui::Id {
     egui::Id::unique("timeline-timer-shift")
 }
 
-/// The room above and below a minimized readout, so the two are equal.
-const BAND_PAD: f32 = 5.0;
+/// The height the digits of the large readout and of the minimized one show at.
+const LARGE_DIGITS: f32 = 11.0;
+const SMALL_DIGITS: f32 = 8.0;
+/// The height of the readout's digits, which the head keeps [`HEAD_GAP`] above and under.
+pub fn digits_height(small: bool) -> f32 {
+    if small { SMALL_DIGITS } else { LARGE_DIGITS }
+}
 
-/// How far the small readout sits below the middle of its band: the digits' visible top is nearer the band's top than
-/// their bottom is to its bottom, so this puts the same visible room above and below the digits.
-const BAND_NUDGE: f32 = 1.0;
+/// The least head a hidden timer leaves: under it the compact ruler's labels would not be whole.
+const LEAST_HEAD: f32 = 35.0;
+/// What a ruler with no column beside it stands higher than that, to give its numbers room.
+const ALONE_ROOM: f32 = 8.0;
 
-/// How far above its panel the Timeline widget is drawn this pass so the room of a hidden or minimized timer goes back
-/// to the rest of the Timeline: the widget lays its readout out at the top of its head block, so drawing it higher, with
-/// the part above the panel clipped, brings everything under it up (the way the sliders' room goes back when one is
-/// hidden). `origin` is the widget's corner. The track panes lie that much higher too: `sliders::panes` takes it off the
-/// head's height.
+/// How far above its panel the Timeline widget is drawn this pass, so the head over the tracks is as tall as what the
+/// header column shows in it: the timer and the toolbar, with the same room ([`HEAD_GAP`]) above, between and under
+/// them. The widget lays its ruler at the bottom of its head, so drawing it higher, with the part above the panel
+/// clipped, brings everything under it up; drawn lower, it makes room for a toolbar of two rows. `origin` is the
+/// widget's corner. The track panes lie that much higher too: `sliders::panes` takes it off the head's height.
 ///
-/// `toolbar` is the room the toolbar of a header column FilmCraft draws itself takes: the head is never shorter than
-/// that and the timer over it. `small` is whether that column has no room left for the large readout and its cog: the
-/// readout there is then the small one whatever the setting says.
+/// `toolbar` is the room the column's toolbar takes, the gap under it included, or `None` while the column is off the
+/// panel. `small` is whether that column has no room left for the large readout and its cog: the readout there is then
+/// the small one whatever the setting says.
 pub fn timeline_shift(app: &FilmcraftApp, ctx: &egui::Context, origin: Pos2, toolbar: Option<f32>, small: bool) -> f32 {
     let applied = ctx.data(|d| d.get_temp::<f32>(shift_key())).unwrap_or(0.0);
     let compact = app.session.state.timeline_ui.compact_markers;
@@ -269,10 +278,9 @@ pub fn timeline_shift(app: &FilmcraftApp, ctx: &egui::Context, origin: Pos2, too
         && let Some(origin) = before
         && let Ok(rect) = crate::control::keyed_rect(ctx, "timeline.timecode")
     {
-        let toolbar_top = crate::control::keyed_rect(ctx, "timeline.toggle.snap").map_or(rect.max.y - origin.y + 4.0, |snap| snap.min.y - origin.y);
         let flags = crate::control::keyed_rect(ctx, "timeline.markers").ok().filter(|_| !compact);
         let flags_top = flags.map_or(0.0, |flags| (flags.min.y - origin.y).max(0.0));
-        let place = TimerPlace { offset: rect.min - origin, size: rect.size(), toolbar_top, flags_top, compact, units };
+        let place = TimerPlace { offset: rect.min - origin, size: rect.size(), flags_top, compact, units };
         ctx.data_mut(|d| d.insert_temp(place_key(), place));
     }
     // a place measured with the other marker look is of no use: draw unmoved, and measure again
@@ -280,24 +288,21 @@ pub fn timeline_shift(app: &FilmcraftApp, ctx: &egui::Context, origin: Pos2, too
     if place.is_none() {
         ctx.request_repaint();
     }
-    let shift = match place {
-        // the toolbar rises to where the readout began
-        Some(place) if timer_hidden(app, TimerHost::Timeline) => (place.toolbar_top - place.offset.y).max(0.0),
-        // the readout's small band, with the same room above and below it
-        Some(place) if small || timer_minimized(app, TimerHost::Timeline) => (place.toolbar_top - (BAND_PAD * 2.0 + SMALL_H)).max(0.0),
-        _ => 0.0,
+    // the Work Area Bar raises the ruler's lines and numbers this far, and a head the ruler alone fills grows by what
+    // keeps them level with the toolbar
+    let barred = app.session.active_sequence().is_some_and(|q| q.work_area.is_some());
+    let (raised, bar_room) = if barred { (8.0, 12.0) } else { (0.0, 0.0) };
+    let head = match toolbar {
+        // no column: the ruler alone
+        None => LEAST_HEAD + ALONE_ROOM + bar_room,
+        Some(toolbar) if timer_hidden(app, TimerHost::Timeline) => (toolbar + HEAD_GAP).max(LEAST_HEAD + bar_room),
+        Some(toolbar) => toolbar + 2.0 * HEAD_GAP + digits_height(small || timer_minimized(app, TimerHost::Timeline)),
     };
-    let shift = match toolbar {
-        Some(toolbar) => {
-            let above = if timer_hidden(app, TimerHost::Timeline) { 3.0 } else { SMALL_H + 6.0 };
-            shift.min((super::super::sliders::TOP_H - toolbar - above).max(0.0))
-        }
-        None => shift,
-    };
+    let shift = place.map_or(0.0, |_| super::super::sliders::TOP_H - head);
     // Classic marker flags stand near the top of the ruler: the widget is not drawn higher than leaves them whole, so
-    // they are always in view and the room they need is not given back.
+    // they are always in view and the room they need is not given back. Under the Work Area Bar they stand higher.
     let shift = match place {
-        Some(place) if !compact => shift.min((place.flags_top - 1.0).max(0.0)),
+        Some(place) if !compact => shift.min((place.flags_top - raised - super::super::ruler_markers::FLAG_LIFT - 1.0).max(0.0)),
         _ => shift,
     };
     ctx.data_mut(|d| d.insert_temp(shift_key(), shift));
@@ -310,59 +315,43 @@ pub fn large_timer_reach(ctx: &egui::Context) -> Option<f32> {
     ctx.data(|d| d.get_temp::<TimerPlace>(place_key())).map(|place| place.offset.x + place.size.x + COG_GAP + 6.0)
 }
 
-/// The large Timeline readout and its cog in a header column FilmCraft draws itself, `corner` being the column's top left.
-/// Returns the readout's rect.
-pub fn column_timer(app: &mut FilmcraftApp, ui: &mut egui::Ui, corner: Pos2) -> Option<Rect> {
-    let place = ui.ctx().data(|d| d.get_temp::<TimerPlace>(place_key()))?;
-    let field = Rect::from_min_size(corner + place.offset, place.size);
+/// Where the large readout stands from the widget's top left, and its size.
+pub fn large_timer_place(ctx: &egui::Context) -> Option<(egui::Vec2, egui::Vec2)> {
+    ctx.data(|d| d.get_temp::<TimerPlace>(place_key())).map(|place| (place.offset, place.size))
+}
+
+/// The large Timeline readout at `at` in the header column, with its cog or, without the room for one, only the menu a
+/// right click on the readout opens.
+pub fn column_timer(app: &mut FilmcraftApp, ui: &mut egui::Ui, at: Pos2, size: egui::Vec2, cog: bool) {
+    let field = Rect::from_min_size(at, size);
     large_timecode(app, ui, field);
-    timer_settings(app, ui, TimerHost::Timeline, field, false);
-    Some(field)
+    // the large readout: there is room for it, so it may be minimized
+    timer_menu(app, ui, TimerHost::Timeline, field, false, cog, true);
 }
 
-/// The Timeline's timer once the panel is drawn: the cog beside the large readout, or, minimized, a small readout in the
-/// room the large one gave up (covering what shows of it) that scrubs and edits the playhead as the large one does, or
-/// nothing when hidden. `shift` is what [`timeline_shift`] gave.
-pub fn timeline_timer(app: &mut FilmcraftApp, ui: &mut egui::Ui, origin: Pos2, shift: f32) {
-    let ctx = ui.ctx().clone();
-    let Some(place) = ctx.data(|d| d.get_temp::<TimerPlace>(place_key())) else { return };
-    let field = Rect::from_min_size(origin + place.offset - vec2(0.0, shift), place.size);
-    let t = Tokens::for_dark(app.ui.dark);
-    if timer_hidden(app, TimerHost::Timeline) {
-        // where the widget could not be drawn high enough to put the whole readout out of sight, the rest of it is
-        // covered, and takes no click
-        let below = (origin.y + place.toolbar_top - shift - 1.0).min(field.max.y);
-        if below > origin.y {
-            let cover = Rect::from_min_max(pos2(field.min.x - 2.0, origin.y), pos2(field.max.x + 2.0, below));
-            ui.painter().rect_filled(cover, 0.0, t.panel_bg);
-            ui.interact(cover, egui::Id::unique("timeline-timer-hidden"), Sense::click_and_drag());
-        }
-        return;
+/// `time` as a readout `room` wide shows it: in milliseconds or audio samples the digits after the seconds are left out
+/// from the last one, as many as do not fit. Measured with the widest digits, so their number holds while the time runs.
+fn fitted(ui: &egui::Ui, app: &FilmcraftApp, mut time: String, room: f32) -> String {
+    if app.session.state.timeline_ui.time_units == filmcraft_project::TimeUnits::Frames {
+        return time;
     }
-    if !timer_minimized(app, TimerHost::Timeline) {
-        // the widget's readout counts from zero: with a Start Time a readout of our own stands over it
-        if app.start_offset() != filmcraft_time::Tick::ZERO {
-            large_timecode(app, ui, field);
+    while time.matches(':').count() >= 3 && small_width(ui, app.ui.dark, &time) > room {
+        time.pop();
+        if time.ends_with(':') {
+            time.pop();
         }
-        timer_settings(app, ui, TimerHost::Timeline, field, false);
-        return;
     }
-    let Some(format) = app.session.active_sequence().map(|seq| app.time_format(seq)) else { return };
-    let width = small_width(ui, app.ui.dark, &craft::timeline::format_time(app.session.precise_playhead() + app.start_offset(), &format));
-    let band = Rect::from_min_size(pos2(field.min.x, origin.y + BAND_PAD + BAND_NUDGE), vec2(width, SMALL_H));
-    // the large readout's part that still shows is covered; the small one answers in its place
-    let cover = Rect::from_min_max(pos2(field.min.x - 2.0, origin.y), pos2(field.max.x + 2.0, field.max.y.max(band.max.y + BAND_PAD - BAND_NUDGE)));
-    ui.painter().rect_filled(cover, 0.0, t.panel_bg);
-    small_timecode(app, ui, cover, band);
-    timer_settings(app, ui, TimerHost::Timeline, band, true);
+    time
 }
 
-/// A small readout of the playhead's time with its top left corner at `at`, which scrubs and edits it as the minimized
-/// timer does. Returns the room it takes.
-pub fn compact_readout(app: &mut FilmcraftApp, ui: &mut egui::Ui, at: Pos2) -> Rect {
+/// A small readout of the playhead's time centred on `middle` under `top` and no wider than `room`, which scrubs and
+/// edits it as the minimized timer does. Returns the room it takes.
+pub fn compact_readout(app: &mut FilmcraftApp, ui: &mut egui::Ui, middle: f32, top: f32, room: f32) -> Rect {
+    let at = pos2(middle, top);
     let Some(format) = app.session.active_sequence().map(|seq| app.time_format(seq)) else { return Rect::from_min_size(at, egui::Vec2::ZERO) };
-    let width = small_width(ui, app.ui.dark, &craft::timeline::format_time(app.session.precise_playhead() + app.start_offset(), &format));
-    let band = Rect::from_min_size(at, vec2(width, SMALL_H));
+    let time = craft::timeline::format_time(app.session.precise_playhead() + app.start_offset(), &format);
+    let width = small_width(ui, app.ui.dark, &fitted(ui, app, time, room));
+    let band = Rect::from_min_size(pos2((middle - width / 2.0).round(), top), vec2(width, SMALL_H));
     small_timecode(app, ui, band.expand(2.0), band);
     band
 }
@@ -407,8 +396,9 @@ fn small_timecode(app: &mut FilmcraftApp, ui: &mut egui::Ui, hit: Rect, band: Re
         ctx.memory_mut(|m| m.request_focus(field_id));
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("timeline-timer-edit-fresh"), true));
     }
+    // a field being typed in holds the whole time, whatever the readout has room for
     let Some(mut text) = editing else {
-        ui.painter().text(pos2(band.min.x, band.center().y), Align2::LEFT_CENTER, shown, font, t.hot_text);
+        ui.painter().text(pos2(band.min.x, band.center().y), Align2::LEFT_CENTER, fitted(ui, app, shown, band.width()), font, t.hot_text);
         return;
     };
     let fresh = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("timeline-timer-edit-fresh"))).unwrap_or(false);

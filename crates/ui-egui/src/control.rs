@@ -483,7 +483,7 @@ fn handle_ui_set(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Resu
     let explicit_zoom_or_scroll = timeline.is_some_and(|tl| ["pps", "scroll"].iter().any(|key| tl.get(*key).and_then(Value::as_f64).is_some()));
     // Validate both Timeline sections before changing either, so a rejected patch leaves no half-applied view.
     validate_timeline_patch(p)?;
-    validate_timeline_settings_patch(p)?;
+    validate_timeline_settings_patch(p, app.session.state.timeline_ui.time_units)?;
     if explicit_view {
         app.prepare_timeline_view_for_control_edit();
     }
@@ -674,33 +674,37 @@ struct TimelineSettingsPatch {
     time_units: Option<filmcraft_project::TimeUnits>,
 }
 
-/// Read and check the `timelineSettings` part of a `ui.set` payload before any state changes.
-fn validate_timeline_settings_patch(p: &Value) -> Result<Option<TimelineSettingsPatch>, String> {
+/// Read and check the `timelineSettings` part of a `ui.set` payload before any state changes. `units` is what the
+/// Timeline counts in now: the Maximum Zoom Level's range follows it, or the units the same patch sets.
+fn validate_timeline_settings_patch(p: &Value, units: filmcraft_project::TimeUnits) -> Result<Option<TimelineSettingsPatch>, String> {
     let Some(value) = p.get("timelineSettings") else { return Ok(None) };
     let patch: TimelineSettingsPatch = serde_json::from_value(value.clone()).map_err(|e| format!("timelineSettings: {e}"))?;
+    let counted = patch.time_units.unwrap_or(units);
+    let (low, high) = (0.05 * counted.zoom_scale(), counted.longest_zoom_level());
     if let Some(seconds) = patch.max_zoom_level
-        && (!seconds.is_finite() || !(0.05..=3.0).contains(&seconds))
+        && (!seconds.is_finite() || !(low..=high).contains(&seconds))
     {
-        return Err("timelineSettings.maxZoomLevel must be a finite number between 0.05 and 3 seconds".into());
+        return Err(format!("timelineSettings.maxZoomLevel must be a finite number between {low} and {high} seconds"));
     }
     Ok(Some(patch))
 }
 
 /// Apply project-scoped Timeline settings that automation can also change through the controls.
 fn set_timeline_settings(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Result<(), String> {
-    let Some(patch) = validate_timeline_settings_patch(p)? else { return Ok(()) };
+    let units = app.session.state.timeline_ui.time_units;
+    let Some(patch) = validate_timeline_settings_patch(p, units)? else { return Ok(()) };
 
     let before = app.session.state.timeline_ui.clone();
     if let Some(smooth) = patch.smooth_animations {
         app.session.state.timeline_ui.smooth_animations = smooth;
     }
-    if let Some(seconds) = patch.max_zoom_level {
-        app.session.state.timeline_ui.max_zoom_seconds = seconds;
-        app.session.state.timeline_ui.max_zoom_last_custom = seconds;
-        app.session.state.timeline_ui.max_zoom_custom = true;
-    }
     if let Some(units) = patch.time_units {
         app.session.state.timeline_ui.time_units = units;
+    }
+    if let Some(seconds) = patch.max_zoom_level {
+        // kept as it reads in Frames, for the units counted in now
+        let frames = seconds / app.session.state.timeline_ui.time_units.zoom_scale();
+        app.session.state.timeline_ui.set_max_zoom(filmcraft_project::MaxZoom { seconds: frames, custom: true, last_custom: frames });
     }
     let hidden_changed = patch.zoom_bar_hidden.is_some_and(|hidden| hidden != before.zoom_bar_hidden);
     if let Some(hidden) = patch.zoom_bar_hidden {
@@ -974,7 +978,7 @@ pub fn inspect(app: &FilmcraftApp, ctx: &egui::Context) -> Value {
         "ui": ui,
         "timelineSettings": {
             "smoothAnimations": app.session.state.timeline_ui.smooth_animations,
-            "maxZoomLevel": app.session.state.timeline_ui.max_zoom_seconds,
+            "maxZoomLevel": app.session.state.timeline_ui.max_zoom_secs(),
             "zoomBarHidden": app.session.state.timeline_ui.zoom_bar_hidden,
             "timeUnits": app.session.state.timeline_ui.time_units,
             "show_position_indicator": app.session.state.timeline_ui.show_position_indicator,

@@ -553,7 +553,8 @@ fn show_active_only(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------------------------------------------------------------------------------------------
 
 fn add_flash_cue(s: &mut Session, p: &Value) -> Result<Value> {
-    let t = s.sequence_rate().snap(sequence_time_p(s, p, "", "markers.addFlashCue")?.unwrap_or(s.playhead()));
+    // a time given is put on its frame; the playhead's is taken as it stands, which in finer units is between frames
+    let t = sequence_time_p(s, p, "", "markers.addFlashCue")?.map_or_else(|| s.precise_playhead(), |t| s.sequence_rate().snap(t));
     let n = s.active_sequence().map(|q| q.markers.iter().filter(|m| m.kind == MarkerKind::FlashCue).count()).unwrap_or(0) + 1;
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| format!("Cue Point {n}"));
     let comment = str_p(p, "comment").unwrap_or("").to_string();

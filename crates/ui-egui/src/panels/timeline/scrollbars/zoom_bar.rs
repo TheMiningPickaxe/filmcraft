@@ -246,8 +246,9 @@ pub(super) fn zoombar_settings_rows(
         // Maximum Zoom Level: the smallest view the zoom bar may collapse to
         settings_heading(ui, t, tl!("Maximum Zoom Level"), tl!("Sets the maximum amount you can zoom in."));
         let zoom_presets = [0.1, 0.2, 0.4, 0.8];
-        let mut zoom_choice =
-            if settings.max_zoom_custom { 4 } else { zoom_presets.iter().position(|v| (*v - settings.max_zoom_seconds).abs() < f64::EPSILON).unwrap_or(2) };
+        // each time unit has its own value
+        let mut zoom = settings.max_zoom();
+        let mut zoom_choice = if zoom.custom { 4 } else { zoom_presets.iter().position(|v| (*v - zoom.seconds).abs() < f64::EPSILON).unwrap_or(2) };
         let zoom_labels = [tl!("Closest"), tl!("Close"), tl!("Default"), tl!("Far"), tl!("Custom")];
         let (r, moved) = ui
             .allocate_ui_with_layout(egui::vec2(row_w, 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -259,41 +260,50 @@ pub(super) fn zoombar_settings_rows(
         if moved {
             match zoom_choice {
                 0..=3 => {
-                    settings.max_zoom_seconds = zoom_presets[zoom_choice];
-                    settings.max_zoom_custom = false;
+                    zoom.seconds = zoom_presets[zoom_choice];
+                    zoom.custom = false;
                 }
                 _ => {
                     // Custom again: restore the last custom value, never reset it to a default
-                    if !settings.max_zoom_custom {
-                        settings.max_zoom_seconds =
-                            if settings.max_zoom_last_custom.is_finite() { settings.max_zoom_last_custom.clamp(0.05, 3.0) } else { 0.4 };
+                    if !zoom.custom {
+                        zoom.seconds = if zoom.last_custom.is_finite() { zoom.last_custom.clamp(0.05, 3.0) } else { 0.4 };
                     }
-                    settings.max_zoom_custom = true;
+                    zoom.custom = true;
                 }
             }
+            settings.set_max_zoom(zoom);
         }
         // A constant, always-visible and editable value row, centered like the sliders. It keeps the
         // popup's height fixed, so the layout is identical on the popup's first frame and forever after.
+        // The setting is kept in seconds as it reads in Frames; the finer units show and take it scaled, in
+        // milliseconds.
+        let frames = settings.time_units == filmcraft_project::TimeUnits::Frames;
+        let scale = settings.time_units.zoom_scale() * if frames { 1.0 } else { 1000.0 };
+        let (unit, decimals, name) = if frames { ("s", 2, tl!("Maximum zoom level in seconds")) } else { ("ms", 3, tl!("Maximum zoom level in milliseconds")) };
+        let tokens = Tokens::for_dark(app.ui.dark);
+        let per_second = if frames { 1.0 } else { 1000.0 };
+        let longest = settings.time_units.longest_zoom_level() * per_second;
+        let options = HotNumberOptions::new(0.05 * scale, (0.05 * scale, longest), decimals, unit, &tokens);
+        // the finer units read as milliseconds without trailing zeros: 50ms, 1ms, 0.125ms
+        let options = if frames { options } else { options.trimmed() };
         value_row(ui, row_w, super::host::id("timeline-zoombar-value-width").with(1), |ui| {
-            let (response, value) = hot_number_numeric(
-                ui,
-                tl!("Maximum zoom level in seconds"),
-                super::host::id("timeline-zoombar-max-zoom"),
-                settings.max_zoom_seconds,
-                HotNumberOptions::new(0.05, (0.05, 3.0), 2, "s", &Tokens::for_dark(app.ui.dark)),
-            );
-            app.auto.add("timeline.zoomBar.settings.maxZoomLevel", response.rect, "Maximum zoom level in seconds");
+            let shown = settings.max_zoom_secs() * per_second;
+            let (response, value) = hot_number_numeric(ui, name, super::host::id("timeline-zoombar-max-zoom"), shown, options);
+            app.auto.add("timeline.zoomBar.settings.maxZoomLevel", response.rect, name);
             if let Some(value) = value {
-                settings.max_zoom_seconds = value;
-                settings.max_zoom_last_custom = value;
-                settings.max_zoom_custom = true;
+                settings.set_max_zoom(filmcraft_project::MaxZoom { seconds: value / scale, custom: true, last_custom: value / scale });
                 changed = true;
             }
         });
+        // what the Timeline counts time in, which the values above follow
+        if host == super::host::BarHost::Timeline {
+            super::super::ruler_markers::units_row(app, ui, row_w, "timeline.zoomBar.settings.units");
+        }
         // `timeline::show` applies the new ceiling after measuring this frame's content width. This
         // popup runs before that measurement, so clamping here could shrink zoom using stale geometry.
         ui.separator();
     }
+    let settings = &mut app.session.state.timeline_ui;
     // Alternate Drag Speed first
     // the gesture is part of the heading only while it is still the way to do it: a Controls
     // rebinding makes it disappear
@@ -479,6 +489,18 @@ fn shift_drag_base(visible_seconds: f64, full_view_seconds: f64, frame_seconds: 
     }
 }
 
+/// With the Maximum Zoom Level at the finest there is, 0.125 ms of audio samples, a Shift drag that deep runs five
+/// times slower; it eases back to the usual speed by eight times that much in view (1 ms). 1.0 everywhere else.
+fn finest_slowdown(units: filmcraft_project::TimeUnits, least_view_seconds: f64, visible_seconds: f64) -> f64 {
+    const FINEST: f64 = 0.000_125;
+    let finest = units == filmcraft_project::TimeUnits::AudioSamples && least_view_seconds > 0.0 && least_view_seconds <= FINEST * 1.01;
+    if !finest || !(visible_seconds.is_finite() && visible_seconds > 0.0) {
+        return 1.0;
+    }
+    let out = ((visible_seconds / least_view_seconds).ln() / 8f64.ln()).clamp(0.0, 1.0);
+    0.2f64.powf(1.0 - out)
+}
+
 /// How much faster a Shift drag on the zoom bar's EDGES runs than the tuned [`shift_drag_base`]
 /// curve at that zoom level: 30x when only 0.1 s is in view, 5x at 1 s, 2x at 10 s, easing back to
 /// the plain curve by a minute (so the full-view sweep stays a sweep). Log-interpolated between the
@@ -513,10 +535,10 @@ fn shift_edge_speed_multiplier(visible_seconds: f64) -> f64 {
     }
 }
 
-/// The Maximum Zoom Level, sanitized: the least of the Timeline the view may show, 0.05-3 s
+/// The Maximum Zoom Level, sanitized: the least of the Timeline the view may show, at most 3 s
 /// (the setting; hostile values give the 0.4 s default).
 fn min_view_secs(v: f64) -> f64 {
-    if v.is_finite() && v > 0.0 { v.clamp(0.05, 3.0) } else { 0.4 }
+    if v.is_finite() && v > 0.0 { v.clamp(super::geometry::LEAST_VIEW_SECS, 3.0) } else { 0.4 }
 }
 
 /// The log-mapped share of the zoom range: 0.0 when the view shows `min_view` seconds (the
@@ -641,9 +663,9 @@ fn zoombar_popup_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, 
         ctx.data_mut(|data| data.insert_temp(zoombar_popup_open_key(), false));
     }
     // Keep one Area and layer alive even while the menu is closed. It needs enough layout room
-    // for the complete settings list; 660 points covers the natural menu plus its frame. The
+    // for the complete settings list; 760 points covers the natural menu plus its frame. The
     // inner ScrollArea caps itself to the viewport only when the window is too short.
-    let popup_height = screen.height().clamp(1.0, 660.0);
+    let popup_height = screen.height().clamp(1.0, 760.0);
     // The visible frame, not the Area around it, is what sits on the pointer: the frame's size and its offset inside
     // the Area are remembered from the last drawing, so the menu opens on the mouse's corner at once.
     let measure_key = super::popup_measure_key(popup_id);
@@ -792,7 +814,7 @@ fn update_zoom_drag(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Resp
         let visible = if pps.is_finite() && pps > 0.0 { view_w.max(1.0) as f64 / pps } else { full_view };
         let speed =
             if app.session.state.timeline_ui.shift_drag_speed.is_finite() { app.session.state.timeline_ui.shift_drag_speed.clamp(0.1, 50.0) } else { 1.0 };
-        shift_drag_base(visible, full_view, frame_seconds) * speed
+        shift_drag_base(visible, full_view, frame_seconds) * speed * finest_slowdown(app.session.state.timeline_ui.time_units, min_view, visible)
     } else {
         1.0
     };
@@ -835,10 +857,10 @@ fn zoom_edge_drag(app: &mut FilmcraftApp, state: ZoomDrag, mode: u8, shift: bool
     }
     let old_scroll = v.scroll;
     zoom_about_center(v, view_w, total, view_w.max(1.0) as f64 / new_vis, min_view);
-    // With playhead centering disabled, both edges zoom symmetrically around the viewport center.
-    // The edge's identity must not change the zoom anchor in this mode.
+    // Zooming out, and zooming at all with playhead centering disabled, both edges zoom symmetrically around the
+    // viewport center: the edge's identity must not change the zoom anchor, or one end of the view stands still.
     let actual_vis = view_w.max(1.0) as f64 / v.pps.max(1e-9);
-    let anchored_scroll = if !app.session.state.timeline_ui.playhead_centering {
+    let anchored_scroll = if !app.session.state.timeline_ui.playhead_centering || !zooming_in {
         old_scroll + (vis - actual_vis) / 2.0
     } else if mode == 2 {
         old_scroll

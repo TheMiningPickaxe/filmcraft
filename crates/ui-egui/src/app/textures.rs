@@ -1,5 +1,10 @@
 use super::*;
 
+/// The name of the texture that holds frame number `frame` of `item` asked for `width` points wide.
+pub(crate) fn thumbnail_name(item: filmcraft_project::ItemId, frame: i64, width: u32) -> String {
+    format!("thumb-{}-{}-{}", item.0, frame, width)
+}
+
 impl FilmcraftApp {
     // ---------------------------------------------------------------- textures
 
@@ -103,7 +108,7 @@ impl FilmcraftApp {
         let rate = pi.frame_rate();
         let frame = rate.frame_at(t);
         let key = FrameKey { target: Target::Item(item), frame, size: width, revision: rev, draft: false };
-        let name = format!("thumb-{}-{}-{}", item.0, frame, width);
+        let name = thumbnail_name(item, frame, width);
         if let Some(img) = self.frames.get(&key) {
             let id = self.texture_for(ctx, &name, key, &img);
             self.thumb_touched(ctx, &name);

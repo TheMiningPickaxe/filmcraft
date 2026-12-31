@@ -1,3 +1,8 @@
+//! The waveforms on the Timeline's audio clips. Each is drawn from peaks made once over the whole sound; zoomed in past
+//! what those can show, from the samples themselves, a column a screen pixel, and closer still each sample by itself.
+
+mod raw;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -94,6 +99,8 @@ pub struct PeakCache {
     /// out walks the whole sequence, so it is kept until the revision changes.
     seen: Mutex<HashMap<ItemId, (u64, u64)>>,
     lane: Lane<PeakKey, Option<Made>>,
+    /// The samples round what is on screen, while zoomed in past the peaks.
+    samples: raw::Samples,
 }
 
 impl PeakCache {
@@ -105,7 +112,8 @@ impl PeakCache {
     /// Drops one item's peaks, and the jobs still making them: those waiting or running, and those that finished but
     /// were not taken yet, which the next pump would otherwise put back on show.
     pub fn forget(&mut self, item: ItemId) {
-        let PeakCache { shown, made_from, seen, lane } = self;
+        let PeakCache { shown, made_from, seen, lane, samples } = self;
+        samples.forget(item);
         if let Some(queue) = lane.existing() {
             queue.reprioritize(|key, priority| (key.0 != item).then_some(priority));
             while let Some(done) = queue.try_recv() {
@@ -154,21 +162,65 @@ impl PeakCache {
         None
     }
 
+    /// The content key of a nested sequence's sound, as of this session revision.
+    fn content(&self, app: &FilmcraftApp, item: ItemId) -> u64 {
+        let revision = app.session.revision;
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.get(&item) {
+            Some(&(rev, key)) if rev == revision => key,
+            _ => {
+                let key = sequence_audio_key(&app.session.project, item);
+                seen.insert(item, (revision, key));
+                key
+            }
+        }
+    }
+
+    /// What `it` is painted from when zoomed in past its peaks, asking for the samples on screen; `None` while the
+    /// peaks show all there is to see. In Frames the detail stops well short of single samples, which only the finer
+    /// units zoom in far enough to tell apart.
+    pub(super) fn fine(&self, app: &FilmcraftApp, ctx: &egui::Context, face: &ClipFace, visible: Rect, it: &TrackItem) -> Option<Fine<'_>> {
+        let body = face.picture;
+        let duration = it.duration.seconds();
+        if !(duration > 0.0 && body.width() > 0.0) {
+            return None;
+        }
+        let sequence = app.session.project.sequence(it.item);
+        let rate = sequence.map_or(48_000.0, |nested| f64::from(nested.settings.sample_rate.max(1)));
+        let points_per_second = f64::from(body.width()) / duration;
+        let per_point = match it.frame_hold {
+            Some(_) => 0.0,
+            None => it.speed.abs() * rate / points_per_second * if it.reverse { -1.0 } else { 1.0 },
+        };
+        let peak = SAMPLES_PER_PEAK * rate / 48_000.0;
+        let frames = app.session.state.timeline_ui.time_units == filmcraft_project::TimeUnits::Frames;
+        let least = if frames { LEAST_IN_FRAMES * rate / 48_000.0 } else { 1.0 };
+        if per_point.abs().max(least) >= peak {
+            return None;
+        }
+        // measured from an end of the clip that is in view, else from the view's own left edge: an end far off screen
+        // does not say where it is closely enough at these zooms
+        let (x, time) = if body.min.x >= visible.min.x - 0.5 {
+            (body.min.x, it.start)
+        } else if body.max.x <= visible.max.x + 0.5 {
+            (body.max.x, it.start + it.duration)
+        } else {
+            (visible.min.x, app.ui.timeline.time.start)
+        };
+        let at = it.source_time_at(time).seconds() * rate;
+        let content = sequence.map_or(0, |_| self.content(app, it.item));
+        let sound = raw::Sound { item: it.item, stream: if sequence.is_some() { 0 } else { it.audio_stream }, content };
+        let fine = Fine { samples: &self.samples, sound, x, time, at, per_point, points_per_second, rate, least };
+        let shown = visible.intersect(body);
+        let (a, b) = (fine.sample_at(shown.min.x), fine.sample_at(shown.max.x));
+        self.samples.want(app, ctx, sound, a.min(b) as i64 - 1, a.max(b) as i64 + 2);
+        Some(fine)
+    }
+
     /// Peaks of a nested sequence's mix, in the same form as a media item's. They are mixed in the background, and again
     /// whenever the sequence's sound changes; until the new ones are ready the old ones stay on show.
     fn request_sequence(&self, app: &FilmcraftApp, ctx: Option<&egui::Context>, item: ItemId) -> Option<&Peaks> {
-        let revision = app.session.revision;
-        let content = {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            match seen.get(&item) {
-                Some(&(rev, key)) if rev == revision => key,
-                _ => {
-                    let key = sequence_audio_key(&app.session.project, item);
-                    seen.insert(item, (revision, key));
-                    key
-                }
-            }
-        };
+        let content = self.content(app, item);
         let key = (item, 0);
         let have = self.shown.get(&key);
         if have.is_some() && self.made_from.get(&item) == Some(&content) {
@@ -197,7 +249,8 @@ impl PeakCache {
 
 /// Takes the finished peak jobs into the cache; once per pass before the Timeline is shown (`clips::pump`).
 pub(super) fn pump_peaks(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let PeakCache { shown, made_from, lane, .. } = &mut app.tl.peaks;
+    let PeakCache { shown, made_from, lane, samples, .. } = &mut app.tl.peaks;
+    samples.pump(ctx);
     let Some(queue) = lane.ready(ctx) else { return };
     // without threads (wasm32) the queue runs nothing by itself: one job a pass
     #[cfg(target_arch = "wasm32")]
@@ -218,12 +271,80 @@ fn take(shown: &mut HashMap<PeakKey, Peaks>, made_from: &mut HashMap<ItemId, u64
     }
 }
 
+/// The samples a peak stands for, at 48 kHz.
+const SAMPLES_PER_PEAK: f64 = 256.0;
+/// The fewest samples a column stands for in Frames, at 48 kHz.
+const LEAST_IN_FRAMES: f64 = 16.0;
+/// How far apart samples stand, in points, for each to be shown by itself, and for it to carry a dot.
+const APART: (f32, f32) = (4.0, 7.0);
+
+/// A clip's sound zoomed in past its peaks: where its samples lie across the clip.
+pub(super) struct Fine<'a> {
+    samples: &'a raw::Samples,
+    sound: raw::Sound,
+    /// A point across the screen, the Timeline's time there and the sample there.
+    x: f32,
+    time: Tick,
+    at: f64,
+    /// Samples to a point: below zero for a reversed clip.
+    per_point: f64,
+    points_per_second: f64,
+    rate: f64,
+    /// The fewest samples a column stands for.
+    least: f64,
+}
+
+impl Fine<'_> {
+    fn sample_at(&self, x: f32) -> f64 {
+        self.at + f64::from(x - self.x) * self.per_point
+    }
+
+    fn x_of(&self, sample: i64) -> f32 {
+        self.x + ((sample as f64 - self.at) / self.per_point) as f32
+    }
+
+    fn time_at(&self, x: f32) -> Tick {
+        self.time + Tick::from_seconds_f64(f64::from(x - self.x) / self.points_per_second)
+    }
+
+    /// How far apart the samples stand, when that is far enough to show each.
+    fn apart(&self) -> Option<f32> {
+        let apart = (1.0 / self.per_point.abs()) as f32;
+        (apart.is_finite() && apart >= APART.0 && self.least <= 1.0).then_some(apart)
+    }
+
+    /// The low and high of channel `channel` over the samples from `a` to `b`: between two samples, the level of the
+    /// line that joins them. `None` while they are not read.
+    fn level(&self, channel: usize, a: f64, b: f64) -> Option<(f32, f32)> {
+        let (mut a, mut b) = (a.min(b), a.max(b));
+        if self.least > 1.0 && b - a < self.least {
+            a = ((a + b) / 2.0 / self.least).floor() * self.least;
+            b = a + self.least;
+        }
+        if b - a < 1.0 {
+            let middle = (a + b) / 2.0;
+            let before = middle.floor();
+            let (one, next) = (self.samples.sample(self.sound, channel, before as i64)?, self.samples.sample(self.sound, channel, before as i64 + 1)?);
+            let v = one + (next - one) * (middle - before) as f32;
+            return Some((v.min(0.0), v.max(0.0)));
+        }
+        self.samples.range(self.sound, channel, a.floor() as i64, b.ceil() as i64)
+    }
+}
+
 /// Paints the waveform of `it` in the picture of `face`, inside `visible`: the lower part of the clip under the name
-/// band, one column a point. Rectified, the first channel stands on the bottom edge; not `rectified`, each channel has
+/// band, one column a point, or from `fine` a column a screen pixel. Rectified, the first channel stands on the bottom edge; not `rectified`, each channel has
 /// its own half, swinging about the half's middle, left over right. As in Premiere it shows the clip's Volume.
 /// `dynamic` is View ▸ Dynamic Audio Waveforms: a logarithmic scale (−48 dB to 0, 0 dB full) instead of the linear one.
-pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, it: &TrackItem, peaks: &Peaks, dynamic: bool, rectified: bool) {
-    const SAMPLES_PER_PEAK: f64 = 256.0;
+pub(super) fn paint(
+    cx: &ContentPainterCx<'_>,
+    face: &ClipFace,
+    visible: Rect,
+    it: &TrackItem,
+    peaks: &Peaks,
+    (dynamic, rectified): (bool, bool),
+    fine: Option<&Fine<'_>>,
+) {
     const SAMPLE_RATE: f64 = 48_000.0;
     let body = face.picture;
     let area = Rect::from_min_max(pos2(body.min.x + 1.0, body.min.y), pos2(body.max.x - 1.0, body.max.y - 1.0));
@@ -253,33 +374,82 @@ pub(super) fn paint(cx: &ContentPainterCx<'_>, face: &ClipFace, visible: Rect, i
     };
     let mut mesh = egui::Mesh::default();
     let dur_px = body.width().max(1.0);
-    for x in (shown.min.x.floor() as i32)..(shown.max.x.ceil() as i32) {
-        let f0 = (x as f32 - body.min.x) / dur_px;
-        let f1 = (x as f32 + 1.0 - body.min.x) / dur_px;
-        let t0 = it.start + Tick((it.duration.0 as f64 * f0 as f64) as i64);
-        let t1 = it.start + Tick((it.duration.0 as f64 * f1 as f64) as i64);
-        let s0 = (it.source_time_at(t0).seconds() * SAMPLE_RATE / SAMPLES_PER_PEAK) as usize;
-        let s1 = ((it.source_time_at(t1).seconds() * SAMPLE_RATE / SAMPLES_PER_PEAK) as usize).max(s0 + 1);
-        let volume = crate::panels::timeline_volume::gain_at(it, t0);
-        for &(list, room, _) in &halves {
-            let (mut low, mut high) = (0f32, 0f32);
-            for &(a, b) in list.iter().skip(s0).take(s1 - s0) {
-                low = low.min(a).min(b);
-                high = high.max(a).max(b);
+    // the low and high of a list of peaks from `s0` to `s1`, in peaks
+    let of_peaks = |list: &[(f32, f32)], s0: usize, s1: usize| {
+        list.iter().skip(s0).take(s1 - s0).fold((0f32, 0f32), |(low, high), &(a, b)| (low.min(a).min(b), high.max(a).max(b)))
+    };
+    // where a level from `low` to `high` is inked in `room`
+    let span = |room: Rect, low: f32, high: f32, volume: f32| {
+        if rectified {
+            let h = level(high.max(-low) * volume) * room.height();
+            (room.max.y - h, room.max.y)
+        } else {
+            let half = room.height() * 0.5;
+            (room.center().y - level(high * volume) * half, room.center().y + level(-low * volume) * half)
+        }
+    };
+    let pixel = 1.0 / cx.painter.ctx().pixels_per_point().max(0.1);
+    let wide = if fine.is_some() { pixel } else { 1.0 };
+    let apart = fine.and_then(Fine::apart);
+    let left = (shown.min.x / wide).floor() * wide;
+    let columns = ((shown.max.x - left) / wide).ceil().max(0.0) as usize;
+    // behind the single samples the shape is faint, so that each stands out from it
+    let body_ink = if apart.is_some() { col.gamma_multiply(0.45) } else { col };
+    for column in 0..columns {
+        let x = left + column as f32 * wide;
+        let (s0, s1, volume) = match fine {
+            Some(fine) => (fine.sample_at(x), fine.sample_at(x + wide), crate::panels::timeline_volume::gain_at(it, fine.time_at(x))),
+            None => {
+                let f0 = (x - body.min.x) / dur_px;
+                let f1 = (x + 1.0 - body.min.x) / dur_px;
+                let t0 = it.start + Tick((it.duration.0 as f64 * f0 as f64) as i64);
+                let t1 = it.start + Tick((it.duration.0 as f64 * f1 as f64) as i64);
+                (it.source_time_at(t0).seconds() * SAMPLE_RATE, it.source_time_at(t1).seconds() * SAMPLE_RATE, crate::panels::timeline_volume::gain_at(it, t0))
             }
-            let (from, to) = if rectified {
-                let h = level(high.max(-low) * volume) * room.height();
-                (room.max.y - h, room.max.y)
-            } else {
-                let half = room.height() * 0.5;
-                (room.center().y - level(high * volume) * half, room.center().y + level(-low * volume) * half)
+        };
+        for (channel, &(list, room, _)) in halves.iter().enumerate() {
+            let (low, high) = match fine {
+                Some(fine) => fine.level(channel, s0, s1).unwrap_or_else(|| {
+                    // not read yet: the peaks stand in
+                    let to_peak = SAMPLE_RATE / fine.rate / SAMPLES_PER_PEAK;
+                    let first = (s0.min(s1) * to_peak) as usize;
+                    of_peaks(list, first, ((s0.max(s1) * to_peak) as usize).max(first + 1))
+                }),
+                None => {
+                    let first = (s0 / SAMPLES_PER_PEAK) as usize;
+                    of_peaks(list, first, ((s1 / SAMPLES_PER_PEAK) as usize).max(first + 1))
+                }
             };
+            let (from, to) = span(room, low, high, volume);
             if to - from > 0.3 {
-                mesh.add_colored_rect(Rect::from_min_max(pos2(x as f32, from), pos2(x as f32 + 1.0, to)), col);
+                mesh.add_colored_rect(Rect::from_min_max(pos2(x, from), pos2(x + wide, to)), body_ink);
             }
         }
     }
     cx.data_shapes([Shape::from(mesh)]);
+    // zoomed in far enough each sample stands by itself: a stem to its level, and a dot there once there is room
+    if let (Some(fine), Some(apart)) = (fine, apart) {
+        let (a, b) = (fine.sample_at(shown.min.x), fine.sample_at(shown.max.x));
+        let mut stems = egui::Mesh::default();
+        let mut dots = Vec::new();
+        for sample in (a.min(b).floor() as i64)..=(a.max(b).ceil() as i64) {
+            let x = fine.x_of(sample);
+            if x < shown.min.x || x > shown.max.x {
+                continue;
+            }
+            let volume = crate::panels::timeline_volume::gain_at(it, fine.time_at(x));
+            for (channel, &(_, room, _)) in halves.iter().enumerate() {
+                let Some(v) = fine.samples.sample(fine.sound, channel, sample) else { continue };
+                let (from, to) = span(room, v.min(0.0), v.max(0.0), volume);
+                stems.add_colored_rect(Rect::from_min_max(pos2(x - 0.5, from), pos2(x + 0.5, to.max(from + pixel))), col);
+                if apart >= APART.1 {
+                    let end = if rectified || v >= 0.0 { from } else { to };
+                    dots.push(Shape::circle_filled(pos2(x, end), 2.0, col));
+                }
+            }
+        }
+        cx.data_shapes(std::iter::once(Shape::from(stems)).chain(dots));
+    }
     // channel label boxes
     if body.width() > 30.0 {
         for (_, room, label) in halves {

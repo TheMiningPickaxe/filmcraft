@@ -24,6 +24,11 @@ impl FilmcraftApp {
         if self.session.trim_play.dynamic.is_some() && crate::framework::take_window_cancel(ctx) {
             let _ = self.session.execute("trim.cancelDynamic", json!({}));
         }
+        // A text field with the keyboard has every key: the editor's shortcuts wait until it is left. Undo, Redo, Cut,
+        // Copy, Paste and Select All go on to `menus::invoke`, which hands them to the field.
+        if ctx.text_edit_focused() {
+            self.fired.retain(|fired| fired.source != FireSource::Key || edits_text(fired.command.id.as_str()));
+        }
         crate::panels::timeline::reconcile_controls_capture(self, ctx);
         // Controls capture owns the whole input pass: it records its input and removes it before any
         // editor command the runtime already matched can interpret the same key or gesture.
@@ -151,6 +156,11 @@ impl FilmcraftApp {
 /// The digit a `toolOpacity.opacity_<name>` command types: `one` to `nine`, `zero`.
 fn digit_of(name: &str) -> Option<u8> {
     ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].iter().position(|n| *n == name).map(|n| n as u8)
+}
+
+/// Whether `id` is a command a focused text field takes for its own text.
+fn edits_text(id: &str) -> bool {
+    matches!(id, "edit.undo" | "edit.redo" | "edit.cut" | "edit.copy" | "edit.paste" | "edit.selectAll" | "edit.select_all")
 }
 
 /// Whether `id` is a transport command.
